@@ -10,8 +10,8 @@ final class CLIHelpTests: XCTestCase {
     /// Canonical name of every key `CLIConfig.set` accepts. Aliases are
     /// deliberately excluded — help should teach one spelling.
     private let settableKeys = [
-        "paused", "sensitivity", "confident", "buffer", "idle", "learn",
-        "debugLogging", "defaultPolicy",
+        "paused", "sensitivity", "confident", "buffer", "idle", "learn", "spelling",
+        "fastBoundary", "wholeSwap", "debugLogging", "defaultPolicy",
     ]
 
     func testHelpDocumentsEverySettableKey() {

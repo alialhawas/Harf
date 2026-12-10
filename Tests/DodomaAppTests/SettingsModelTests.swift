@@ -180,6 +180,17 @@ final class SettingsModelTests: XCTestCase {
             "a change made from the menu shows up in an open window")
     }
 
+    // MARK: - Spelling
+
+    func testTheSpellingToggleWritesThroughToTheStore() {
+        XCTAssertTrue(model.settings.spellingSuggestions)
+
+        model.setSpellingSuggestions(false)
+
+        XCTAssertFalse(model.settings.spellingSuggestions)
+        XCTAssertFalse(store.settings.spellingSuggestions)
+    }
+
     // MARK: - Vocabulary
 
     func testAddedWordIsListedAsManualRegardlessOfCount() {

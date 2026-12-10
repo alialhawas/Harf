@@ -13,7 +13,7 @@
 <text x="825" y="72" font-family="-apple-system,'Segoe UI',Inter,sans-serif" font-size="16" font-weight="600" fill="#f1f3f6" text-anchor="middle">Buffer</text>
 <text x="825" y="96" font-family="'JetBrains Mono','SF Mono',Menlo,monospace" font-size="11.5" font-weight="500" fill="#6b7585" text-anchor="middle">cleared on Enter, click, idle</text>
 <path d="M 825 126 L 825 168" stroke="#5bc2ab" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
-<text x="837.0" y="140.0" font-family="'JetBrains Mono','SF Mono',Menlo,monospace" font-size="11.5" font-weight="500" fill="#6b7585" text-anchor="start">you pause 1s</text>
+<text x="837.0" y="140.0" font-family="'JetBrains Mono','SF Mono',Menlo,monospace" font-size="11.5" font-weight="500" fill="#6b7585" text-anchor="start">you pause</text>
 <rect x="690" y="168" width="270" height="54" rx="12" fill="#131b24" stroke="#5bc2ab" stroke-width="1.5"/>
 <text x="825" y="200" font-family="-apple-system,'Segoe UI',Inter,sans-serif" font-size="15" font-weight="600" fill="#5bc2ab" text-anchor="middle">Evaluate</text>
 <path d="M 825 222 L 825 264" stroke="#5bc2ab" stroke-width="1.6" fill="none" marker-end="url(#a)"/>

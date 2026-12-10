@@ -81,11 +81,15 @@ final class FocusOracle {
     static let deadline: TimeInterval = 0.25
 
     private let queue = DispatchQueue(label: "com.ali.dodoma.ax", qos: .userInitiated)
+    fileprivate var axQueue: DispatchQueue { queue }
     private let timeoutQueue = DispatchQueue(label: "com.ali.dodoma.ax.deadline", qos: .utility)
 
     /// Queue-confined cache of the last security verdict.
     private var cachedElement: AXUIElement?
     private var cachedSecurity: SecureFieldState = .unknown
+    /// Queue-confined: the element the last caret verification read text
+    /// from, and its process. The whole swap writes only into this element.
+    private var verifiedElement: (pid: pid_t, element: AXUIElement)?
 
     // MARK: - Public API
 
@@ -202,6 +206,29 @@ final class FocusOracle {
         queue.async { [weak self] in
             self?.cachedElement = nil
             self?.cachedSecurity = .unknown
+            self?.verifiedElement = nil
+        }
+    }
+
+    /// The focused element, for the whole swap, provided it is the element
+    /// the last caret verification read. Every call the surface makes runs on
+    /// this oracle's queue, behind any inspection already on it, under the
+    /// same per-element messaging timeout.
+    ///
+    /// Called from the injector's queue, which waits; never from this queue
+    /// or the main thread.
+    func verifiedSurface() -> FocusedSurface {
+        dispatchPrecondition(condition: .notOnQueue(queue))
+        return queue.sync {
+            guard let verified = verifiedElement else { return .unavailable }
+            let application = AXUIElementCreateApplication(verified.pid)
+            _ = AXUIElementSetMessagingTimeout(application, Self.messagingTimeout)
+            guard let focused = element(application, kAXFocusedUIElementAttribute) else {
+                return .unavailable
+            }
+            guard CFEqual(focused, verified.element) else { return .focusChanged }
+            _ = AXUIElementSetMessagingTimeout(focused, Self.messagingTimeout)
+            return .surface(AccessibilityTextSurface(element: focused, oracle: self))
         }
     }
 
@@ -222,6 +249,7 @@ final class FocusOracle {
         guard security == .notSecure, let caretTextLength else {
             return FocusInspection(security: security, caretRead: .unavailable)
         }
+        verifiedElement = (pid, focused)
         return FocusInspection(
             security: security, caretRead: caretRead(of: focused, length: caretTextLength))
     }
@@ -257,7 +285,7 @@ final class FocusOracle {
     /// cross-platform toolkits report it as a role instead, so both are treated
     /// as secure. An element that answers neither attribute is not a text field
     /// we can reason about, so it stays `.unknown`.
-    private func securityOf(_ element: AXUIElement) -> SecureFieldState {
+    fileprivate func securityOf(_ element: AXUIElement) -> SecureFieldState {
         let subrole = string(element, kAXSubroleAttribute)
         if subrole == (kAXSecureTextFieldSubrole as String) { return .secure }
         let role = string(element, kAXRoleAttribute)
@@ -417,7 +445,7 @@ final class FocusOracle {
 
     // MARK: - Attribute helpers
 
-    private func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    fileprivate func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID()
@@ -425,14 +453,16 @@ final class FocusOracle {
         return (value as! AXUIElement)
     }
 
-    private func string(_ element: AXUIElement, _ attribute: String) -> String? {
+    fileprivate func string(_ element: AXUIElement, _ attribute: String) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
         else { return nil }
         return value as? String
     }
 
-    private func string(_ element: AXUIElement, _ attribute: String, parameter: AXValue) -> String?
+    fileprivate func string(
+        _ element: AXUIElement, _ attribute: String, parameter: AXValue
+    ) -> String?
     {
         var value: CFTypeRef?
         guard
@@ -442,7 +472,7 @@ final class FocusOracle {
         return value as? String
     }
 
-    private func range(_ element: AXUIElement, _ attribute: String) -> CFRange? {
+    fileprivate func range(_ element: AXUIElement, _ attribute: String) -> CFRange? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXValueGetTypeID()
@@ -454,6 +484,94 @@ final class FocusOracle {
 }
 
 extension FocusOracle: FocusInspecting {}
+
+/// What the whole swap finds when it asks for the focused element.
+enum FocusedSurface {
+    case surface(TextSurface)
+    /// The focused element is not the one the caret was verified in.
+    case focusChanged
+    /// No caret verification to compare with, or no focused element.
+    case unavailable
+}
+
+/// `TextSurface` over a real accessibility element.
+///
+/// Each call is one synchronous round trip, made on the oracle's queue so it
+/// cannot interleave with an inspection, and bounded by the messaging timeout
+/// set on the element. The caller is the injector's queue, which is allowed to
+/// wait; nothing here may be called from the oracle's queue or the main thread.
+private final class AccessibilityTextSurface: TextSurface {
+    private let element: AXUIElement
+    private let oracle: FocusOracle
+    private let queue: DispatchQueue
+
+    init(element: AXUIElement, oracle: FocusOracle) {
+        self.element = element
+        self.oracle = oracle
+        self.queue = oracle.axQueue
+    }
+
+    var security: SecureFieldState {
+        queue.sync { oracle.securityOf(element) }
+    }
+
+    func selectedRange() -> TextSpan? {
+        queue.sync {
+            oracle.range(element, kAXSelectedTextRangeAttribute)
+                .map { TextSpan(location: $0.location, length: $0.length) }
+        }
+    }
+
+    func string(in span: TextSpan) -> String? {
+        queue.sync {
+            var range = CFRange(location: span.location, length: span.length)
+            if let argument = AXValueCreate(.cfRange, &range),
+               let text = oracle.string(
+                   element, kAXStringForRangeParameterizedAttribute, parameter: argument)
+            {
+                return text
+            }
+            // The same fallback the caret read uses, for fields with a value
+            // and no parameterized string.
+            guard let value = oracle.string(element, kAXValueAttribute) else { return nil }
+            let units = Array(value.utf16)
+            guard span.location >= 0, span.end <= units.count else { return nil }
+            return String(decoding: units[span.location..<span.end], as: UTF16.self)
+        }
+    }
+
+    func isSettable(_ attribute: TextSurfaceAttribute) -> Bool {
+        queue.sync {
+            var settable = DarwinBoolean(false)
+            let result = AXUIElementIsAttributeSettable(
+                element, Self.name(of: attribute) as CFString, &settable)
+            return result == .success && settable.boolValue
+        }
+    }
+
+    func setSelectedRange(_ span: TextSpan) -> Bool {
+        queue.sync {
+            var range = CFRange(location: span.location, length: span.length)
+            guard let value = AXValueCreate(.cfRange, &range) else { return false }
+            return AXUIElementSetAttributeValue(
+                element, kAXSelectedTextRangeAttribute as CFString, value) == .success
+        }
+    }
+
+    func setSelectedText(_ text: String) -> Bool {
+        queue.sync {
+            AXUIElementSetAttributeValue(
+                element, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+        }
+    }
+
+    private static func name(of attribute: TextSurfaceAttribute) -> String {
+        switch attribute {
+        case .selectedRange: return kAXSelectedTextRangeAttribute
+        case .selectedText: return kAXSelectedTextAttribute
+        }
+    }
+}
 
 /// Fires its handler exactly once, whoever gets there first.
 private final class Once<Value> {

@@ -233,6 +233,71 @@ make `--status` lie.
 | 122 | With Harf running, type a few sentences of ordinary English first (so there are words part-way to being learned), then run `harf --words add kubectl --lang en` | The command prints `Harf is running and has taken the change.` and no warning about quitting anything. Type `kubectl` in TextEdit on the wrong layout within the next second or two: it is treated as a word this user writes. Wait a minute, run `harf --words list --lang en` again: `kubectl` is still there, and the words that were on the way have kept their counts | ★ |
 | 123 | Repeat row 122 with `harf --words remove kubectl --lang en`, then wait a full minute and run `harf --words list --lang en`; then `harf --words clear` and wait another minute | The word stays removed and `clear` stays cleared — neither comes back when the running copy next writes the file. This is the whole point: before, the running copy's own save undid any of the three within about twenty seconds | ★ |
 
+## L. Spelling suggestions
+
+Rows added with the spelling suggestions. The decision and the wiring are
+covered headlessly against a fake spell checker; what only hardware can show is
+the real `NSSpellChecker` answering in time, and the card in front of a real
+application.
+
+| # | Do | Expect | ★ |
+| --- | --- | --- | --- |
+| 124 | With the English layout selected, type `this is wierd ` in TextEdit and wait a second | A card offers `weird `. Nothing is rewritten until you press ⇥; after ⇥ the word is corrected, the space after it is still there, and **the input source does not change**. `make logs` names neither word | ★ |
+| 125 | Repeat row 124, accept, then press ⌘⌥Z; type `so wierd ` again | The undo puts `wierd ` back without switching layout. The retyped word gets no card for a minute; dismiss a card with Esc and the same holds | |
+| 126 | Type `I met Wierd `, then `teh `, then `hgsghl ` | No spelling card for the first two (a name mid-sentence, under four letters). The third is the layout fix it always was — the spell checker is never consulted for a wrong-layout run | |
+| 127 | `harf --set spelling off`, then repeat row 124; `harf --status` | No card. `--status` reads `spelling         no`. `harf --set spelling on` brings it back without a restart | |
+
+## M. Correcting as soon as a word is finished (`fastBoundary`, on by default) and latency
+
+Rows for the fast trigger and the keystroke hold. The trigger, the verdict
+cache and the hold's ordering are covered headlessly against a scripted
+injector and a simulated tap; what only hardware can show is real events being
+held, re-created under the new layout and delivered in order by the window
+server, in real applications. Run with the defaults: a fresh install, or
+`harf --set fastBoundary on` if it was switched off.
+
+| # | Do | Expect | ★ |
+| --- | --- | --- | --- |
+| 128 | On a fresh install, and after upgrading from 1.0.1 with its settings in place, run `harf --status` | `fast correction  yes`. The Settings window's General tab shows **Correct as soon as a word is finished** on | |
+| 129 | In TextEdit, on the English layout, type `hgsghl ugdl ;dt ` without stopping, then type `hgsghl ` and keep typing `ugdl ;dt ` straight on, without waiting for the correction | The first run is corrected about a third of a second after you stop, not a second. In the second, the keys typed while `hgsghl ` was being rewritten appear **after** `السلام `, in Arabic, with nothing lost, doubled or out of order, and the later words need no correction of their own | ★ |
+| 130 | Repeat row 129 in a browser text field (Safari or Chrome) | Same: no lost, stray or reordered characters | ★ |
+| 131 | Repeat row 129 in an Electron app (Slack or VS Code) | Same | ★ |
+| 132 | Repeat row 129 in Terminal, with Terminal's policy left at its default | Whatever Terminal's policy says happens, exactly as with the setting off; with Terminal set to normal, the same as row 129. No character typed during a correction is lost | ★ |
+| 133 | After a correction from row 129, press ⌘⌥Z | The original text comes back and the layout returns | |
+| 134 | Hold Shift, or press ⌘C, in the middle of a correction | The modifier and the chord reach the application after the correction, in order; no key is left stuck down, and Shift does not stay latched — the next correction is not refused as "modifier held" | ★ |
+| 135 | Type `hgsg`, pause half a second, then finish `hl ` | Nothing is rewritten during the pause inside the first word; the whole word is corrected after the space | |
+| 136 | After rows 129–135, run `harf --latency` | Groups for `automatic · boundary` and `automatic · idle` with p50/p95/p99 response and per-stage times, a `verdict` line counting `cached` and `computed`, an `edit by` line, and the outcome counts. With Harf just started and nothing typed, it says plainly that there are no samples | |
+| 137 | `harf --set fastBoundary off`, then `harf --status` and repeat row 129 | `fast correction  no`, and the General tab switch off without a restart. Corrections come a second after you stop; keys typed during a correction reach the application as they arrive and are dropped from the buffer, exactly as in 1.0.1 | |
+| 137a | Hold a letter key down so it repeats, through a correction | Every repeat lands after the correction, in order; the key does not keep repeating after you let go | ★ |
+| 137b | Turn Caps Lock on, type `HGSGHL ` and keep typing through the correction | Corrected as with Caps Lock off; the keys typed during it come out as Caps Lock says, and the Caps Lock light and state are unchanged | ★ |
+| 137c | Quit Harf from the menu while typing straight through a correction | Every key typed shows up in the application; none is lost with the quit | ★ |
+
+## N. Replacing the whole word in one step (`wholeSwap`, on by default)
+
+Rows for the accessibility range replacement. The decisions, the fallback
+rules and the no-retry rule are covered headlessly against a scripted element;
+what only real applications can show is whether their fields honour a
+selected-range write followed by a selected-text write, and whether the
+read-back tells the truth. Run with the defaults, and after each row check
+`harf --latency` for `edit by wholeSwap` or `keystrokeBurst` and the
+`whole swap fell back` count. `log stream --predicate 'subsystem == "com.ali.dodoma"'`
+names the reason for each fallback.
+
+| # | Do | Expect | ★ |
+| --- | --- | --- | --- |
+| 138 | On a fresh install, and after upgrading from 1.0.1, run `harf --status` | `one-step replace yes`; the General tab shows **Replace the whole word in one step** on, independent of the other switch | |
+| 139 | TextEdit: type `please send hgsghl ` and wait | `please send السلام `, the layout switches to Arabic, the caret is after the space, nothing is selected. `harf --latency` counts it under `edit by wholeSwap` | ★ |
+| 140 | TextEdit: after row 139, press ⌘⌥Z; then, separately, press TextEdit's own ⌘Z after a fresh correction | ⌘⌥Z restores `hgsghl ` and the English layout, also in one step. Note what TextEdit's own ⌘Z does — one step, several, or nothing — for the README | ★ |
+| 141 | Notes: repeat rows 139 and 140 | The same, or every correction under `keystrokeBurst` with a fallback counted and the text still right. Never a half-replaced word | ★ |
+| 142 | Safari: repeat row 139 in a plain `<input>` and in a `<textarea>` | Corrected; in one step or by a counted fallback, never both and never neither | ★ |
+| 143 | Chrome: repeat row 142, then in a rich editor (a Google Docs body or a GitHub comment box) | As row 142. A rich editor that reports success and shows something else must produce a `whole swap … could not verify` fault, no second edit, no undo offer, and every later correction in Chrome under `keystrokeBurst` | ★ |
+| 144 | Slack (or another Electron app): repeat row 139 in the message box | Corrected either way; if the field cannot do it, the first correction falls back and later ones go straight to the burst without a second fallback being counted | ★ |
+| 145 | VS Code: repeat row 139 in an editor tab and in the search box | Corrected either way, with the caret where the text ends; nothing selected afterwards | ★ |
+| 146 | Terminal: with its policy at the default, type a wrong-layout run; then set Terminal to normal and repeat | At the default policy, exactly as with the setting off and never `wholeSwap` under `edit by`. Set to normal, Terminal gets no special case: either a verified one-step replacement or a counted fallback, and the command line reads right either way. Record which | ★ |
+| 147 | In any app from rows 139–145, select a word and press ⌃⌘F; then type a wrong-layout run in a password field | The flip is typed as it always was; the password field is never corrected either way | |
+| 148 | `harf --set wholeSwap off`, then `harf --status` and repeat row 139 | `one-step replace no`, and the General tab switch off without a restart. Corrected by the burst, `edit by keystrokeBurst`, with no fallback counted | |
+| 149 | Switch both off (`harf --set fastBoundary off`, `harf --set wholeSwap off`) and repeat rows 129 and 139 | Exactly 1.0.1: a second's pause, then backspaces and retyping; keys typed during a correction are not held | |
+
 ---
 
 ## Superseded rows, and why

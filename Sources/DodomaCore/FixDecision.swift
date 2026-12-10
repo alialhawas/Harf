@@ -143,6 +143,7 @@ public struct Fix: Equatable, Sendable {
     public let sourceLayoutID: String
     public let replacedText: String
     public let capsMode: CapsMode
+    public let kind: FixKind
 
     public init(
         deleteCount: Int,
@@ -150,7 +151,8 @@ public struct Fix: Equatable, Sendable {
         targetLayoutID: String,
         sourceLayoutID: String,
         replacedText: String,
-        capsMode: CapsMode
+        capsMode: CapsMode,
+        kind: FixKind = .layout
     ) {
         self.deleteCount = deleteCount
         self.insertText = insertText
@@ -158,7 +160,20 @@ public struct Fix: Equatable, Sendable {
         self.sourceLayoutID = sourceLayoutID
         self.replacedText = replacedText
         self.capsMode = capsMode
+        self.kind = kind
     }
+}
+
+/// What a `Fix` corrects, which decides whether applying it touches the
+/// keyboard layout.
+public enum FixKind: String, Equatable, Sendable, CaseIterable {
+    /// Text typed under the wrong layout. Applying it ends by selecting
+    /// `targetLayoutID`.
+    case layout
+    /// A misspelt word, typed under the right layout. `targetLayoutID` equals
+    /// `sourceLayoutID`, and neither applying it nor undoing it selects a
+    /// layout: the user is already typing in the language they mean.
+    case spelling
 }
 
 public enum Decision: Equatable, Sendable {

@@ -13,7 +13,9 @@ layout. Typing Arabic while the US layout is active — or English while Arabic
 is — produces mojibake such as `hgsghl` instead of `السلام`. Harf watches what
 you type, notices when a word only makes sense under the other layout, deletes
 what is on screen and types the correction in its place, switching the keyboard
-layout as it goes.
+layout as it goes. When the layout was right and an English word is simply
+misspelt, it offers the correction on a card instead, and never applies it
+unasked.
 
 It runs as a background agent with no Dock icon, makes no network request unless
 you explicitly ask it to check for a new version, and keeps everything it
@@ -49,7 +51,7 @@ active comes out as `اخص ه`, and gets turned back into `how i`.
 ## How it works
 
 <p align="center">
-  <img src="docs/how-it-works.svg" alt="Keystrokes are captured as keycodes, buffered, and on a one-second pause rendered through both keyboard layouts. Both readings are scored offline; a decisively better reading passes the safety gates and is rewritten in place, a borderline one is offered as a suggestion, and anything else is left alone." width="100%">
+  <img src="docs/how-it-works.svg" alt="Keystrokes are captured as keycodes, buffered, and on a pause rendered through both keyboard layouts. Both readings are scored offline; a decisively better reading passes the safety gates and is rewritten in place, a borderline one is offered as a suggestion, and anything else is left alone." width="100%">
 </p>
 
 The diagram is also available as an [editable Excalidraw
@@ -79,8 +81,8 @@ checkout; keep the adjacent `docs/assets/` directory for its logo, fonts, and SV
 
 Harf does not read the characters on your screen and guess. It records the
 **key codes** you pressed — physical positions on the keyboard, which are the
-same whatever layout is active — and after one second of not typing it renders
-that key sequence twice: once through the layout you actually had selected, and
+same whatever layout is active — and when you pause, a third of a second after
+a finished word or a second otherwise, it renders that key sequence twice: once through the layout you actually had selected, and
 once through the other one. Both renderings are real text produced by macOS's
 own `uchr` tables, not a character substitution table, so shifted keys, Caps
 Lock and the Arabic layout's `لا` ligature all come out right.
@@ -93,6 +95,15 @@ digits, an email address or a path, a word that is legitimate in both languages
 — Harf acts. How much better "far better" has to be is the **aggressiveness**
 setting. A clear win is rewritten silently; a narrower one is offered as a
 suggestion card next to the caret; anything else is ignored and forgotten.
+
+Only when the layout check found nothing does Harf look at spelling, and only at
+the last English word you finished with a space. If it is at least four letters,
+plain lower case (or capitalised at the start of a sentence), unknown to the word
+list and to your own vocabulary, and the macOS spell checker — on the machine,
+asked in English explicitly — has a guess one edit away that the word list does
+know, the guess is offered on the same card. A spelling card is never applied
+without you, never switches the layout, and ⌘⌥Z takes an accepted one back. A
+word that was offered a correction is not counted toward your vocabulary.
 
 ## Install
 
@@ -307,10 +318,70 @@ System Settings → General → Login Items.
 
 ### Automatic fixing
 
-Type normally. One second after you stop, Harf evaluates what you typed; if it
+Type normally. A third of a second after you stop at the end of a word — or a
+second after you stop anywhere else — Harf evaluates what you typed; if it
 acts, the text is replaced, the input source switches, the menu-bar item flashes
 `⇄ ع/E` and the menu gains a `Last fix:` line naming what was replaced, what
 replaced it, in which app and when.
+
+### Correcting as soon as a word is finished
+
+Once a space has finished a word, Harf corrects the run about a third of a
+second after you stop typing — including a pause part-way into the next word.
+The verdict is worked out while you type, so only that pause stands between
+you and the edit. A first word you have not yet finished with a space is left
+alone until the one-second evaluation. The quick pass only ever applies what
+the one-second evaluation would have applied to the same text; cards,
+spelling, learning and the second look stay with the one-second evaluation,
+which still runs. Keys you type while a correction is being written are held
+back and delivered right after it, in order, under the new layout — nothing is
+lost.
+
+```
+harf --set fastBoundary off
+```
+
+switches this off: corrections then wait for a full one-second pause, and keys
+typed during a correction reach the application as they always did — the
+slower, more cautious behaviour.
+
+### Replacing the whole word in one step
+
+Where the application's text field allows it, a correction is written as one
+accessibility replacement of the text behind the caret, instead of a run of
+backspaces followed by the new text. This applies to automatic fixes,
+accepted suggestions and ⌘⌥Z on them; a flip (⌃⌘F) is typed as always.
+
+Before anything is touched, Harf checks that the focused field is the one it
+just verified, is not a password field, has nothing selected, holds exactly
+the text being replaced behind the caret, and lets both the selection and the
+selected text be set. If any of that fails, the backspace correction runs
+instead, and an app whose fields cannot do it at all is not asked again until
+Harf restarts. Once the replacement is written it is read back; if the field
+does not show it, Harf does not retry, fall back or try to repair it — it
+drops what it was tracking, offers no undo for it, and never uses the
+one-step replacement in that app again until Harf restarts. Terminals, and
+apps set to `suggestOnly` or `off` or exempted from caret verification, are
+corrected exactly as before.
+
+An app's own ⌘Z after a one-step replacement may behave differently from after
+a backspace correction — some undo it in one step, some not at all. Harf's
+⌘⌥Z works the same either way.
+
+```
+harf --set wholeSwap off
+```
+
+switches this off: every correction is then erased letter by letter and
+retyped, the slower, more conservative way.
+
+### How long corrections take
+
+`harf --latency` prints how long recent corrections took — per path and
+trigger, from the last key to the edit, with percentiles for each stage, which
+way each was written (`edit by wholeSwap` or `keystrokeBurst`) and how often
+the one-step replacement stepped aside — from the running copy's memory.
+Nothing is written to disk and no text is recorded.
 
 ### The suggestion card
 
@@ -452,8 +523,10 @@ command.
 
 ### Settings
 
-**General** — aggressiveness, with a line explaining each level; the pause
-switch; start at login; and debug logging, which is the only switch that lets
+**General** — aggressiveness, with a line explaining each level; spelling
+suggestions, on by default; **Correct as soon as a word is finished** and
+**Replace the whole word in one step**, both on by default (see above for what
+turning each off does); the pause switch; start at login; and debug logging, which is the only switch that lets
 typed text reach `os_log`, under the `decision` category. It is off by default,
 and switching it off here also clears the `defaults write` override described
 under Troubleshooting.
@@ -552,6 +625,8 @@ What can be learned is deliberately narrow:
   both layouts, scored them, and concluded the text already reads as the
   language it is in. A run that produced a candidate teaches nothing, however it
   was resolved — so wrong-layout text cannot promote itself into the dictionary.
+- **Not a word offered a spelling correction.** Ten typos of the same word
+  would otherwise teach the typo, and it would never be flagged again.
 - **Nothing under three letters**, which is noise rather than vocabulary.
 - **Each language separately.** A word learned while writing English is never
   credited to Arabic.
@@ -762,6 +837,9 @@ Harf 1.0.1
   buffer           200 keystrokes
   idle             10s, then the buffer is dropped
   learning words   yes
+  spelling         yes
+  fast correction  yes
+  one-step replace yes
   debug logging    no
 
   default policy   normal   (every app not listed below)
@@ -805,6 +883,11 @@ harf --set confident 70            fix short words scoring 70% or better
 harf --set buffer 60               hold fewer keystrokes in memory
 harf --set idle 5                  drop them after 5s of silence
 harf --set learn off               stop learning words, erase the file
+harf --set spelling off            stop offering spelling corrections
+harf --set fastBoundary off        wait for a one-second pause before
+                                   correcting, the more cautious timing
+harf --set wholeSwap off           always erase and retype a word rather than
+                                   replace it in one step
 harf --set defaultPolicy off       an allowlist: silent everywhere except the
                                    apps you then set to normal
 harf --policy com.apple.Terminal off
@@ -819,6 +902,9 @@ harf --words add kubectl --lang en
 | `buffer` | 20–500 keystrokes | `200` |
 | `idle` | seconds before the buffer is dropped | `10` |
 | `learn` | `yes` / `no` | `yes` |
+| `spelling` | `yes` / `no` | `yes` |
+| `fastBoundary` | `yes` / `no` | `yes` |
+| `wholeSwap` | `yes` / `no` | `yes` |
 | `debugLogging` | `yes` / `no` | `no` |
 | `defaultPolicy` | `normal` / `suggestOnly` / `off` | `normal` |
 
