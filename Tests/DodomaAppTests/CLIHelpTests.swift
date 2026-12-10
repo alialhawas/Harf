@@ -11,7 +11,7 @@ final class CLIHelpTests: XCTestCase {
     /// deliberately excluded — help should teach one spelling.
     private let settableKeys = [
         "paused", "sensitivity", "confident", "buffer", "idle", "learn", "spelling",
-        "debugLogging", "defaultPolicy",
+        "fastBoundary", "wholeSwap", "debugLogging", "defaultPolicy",
     ]
 
     func testHelpDocumentsEverySettableKey() {

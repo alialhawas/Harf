@@ -191,6 +191,16 @@ final class SettingsModel: ObservableObject {
         accept(store.settings)
     }
 
+    func setFastBoundary(_ enabled: Bool) {
+        store.setFastBoundary(enabled)
+        accept(store.settings)
+    }
+
+    func setWholeSwap(_ enabled: Bool) {
+        store.setWholeSwap(enabled)
+        accept(store.settings)
+    }
+
     func setDefaultPolicy(_ policy: AppPolicy) {
         store.setDefaultPolicy(policy)
         accept(store.settings)
@@ -409,6 +419,25 @@ private struct GeneralTab: View {
             Divider()
 
             Section {
+                Toggle("Correct as soon as a word is finished", isOn: fastBoundary)
+                Text("Fixes a wrong-layout word a third of a second after you finish it, and "
+                    + "keeps what you type meanwhile. Turn off to wait for a full second's "
+                    + "pause, the slower and more cautious way.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Replace the whole word in one step", isOn: wholeSwap)
+                Text("Swaps in the corrected word at once where the app allows it. Turn off to "
+                    + "always erase it letter by letter and retype it, the slower and more "
+                    + "conservative way.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Section {
                 Toggle("Pause Harf", isOn: paused)
                 Text("Nothing is buffered, evaluated or rewritten while this is on. "
                     + "The same switch as ⌘⌥P and the menu item.")
@@ -445,6 +474,14 @@ private struct GeneralTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var fastBoundary: Binding<Bool> {
+        Binding(get: { model.settings.fastBoundary }, set: { model.setFastBoundary($0) })
+    }
+
+    private var wholeSwap: Binding<Bool> {
+        Binding(get: { model.settings.wholeSwap }, set: { model.setWholeSwap($0) })
     }
 
     /// Turning the rule off restores the length rules; turning it on returns

@@ -107,8 +107,10 @@ public enum Segmenter {
     public static let wallAlternateBigram = 0.70
 
     /// Keys whose produced text is a space. Tab and newline never reach here:
-    /// the reset policy clears the buffer on both.
-    private static let whitespaceTexts: Set<String> = [" ", "\u{00A0}"]
+    /// the reset policy clears the buffer on both. `WordBoundary` reads the
+    /// same set, so what completes a token here is what schedules a boundary
+    /// pass there.
+    static let whitespaceTexts: Set<String> = [" ", "\u{00A0}"]
 
     public static func candidate(
         in keys: [CapturedKey],

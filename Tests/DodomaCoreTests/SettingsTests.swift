@@ -94,6 +94,86 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(AppSettings.load(storedJSON: data).spellingSuggestions)
     }
 
+    /// On for everyone: a fresh install, and an upgrade from a version that
+    /// never wrote the keys.
+    func testFastBoundaryAndWholeSwapAreOnByDefault() {
+        XCTAssertTrue(AppSettings.defaults.fastBoundary)
+        XCTAssertTrue(AppSettings().fastBoundary)
+        XCTAssertTrue(AppSettings.defaults.wholeSwap)
+        XCTAssertTrue(AppSettings().wholeSwap)
+    }
+
+    /// The shape 1.0.1 wrote: every key it knew, and neither of these.
+    func testASettingsBlobFrom101ComesUpWithBothOn() throws {
+        let json = """
+            {
+              "schemaVersion": 1,
+              "aggressiveness": "eager",
+              "bufferCapacity": 200,
+              "idleTimeout": 10,
+              "learnVocabulary": true,
+              "spellingSuggestions": false,
+              "appPolicies": {},
+              "defaultPolicy": "normal",
+              "paused": true,
+              "debugLogging": false,
+              "axVerifySkip": []
+            }
+            """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+
+        XCTAssertTrue(decoded.fastBoundary)
+        XCTAssertTrue(decoded.wholeSwap)
+        XCTAssertFalse(decoded.spellingSuggestions)
+        XCTAssertEqual(decoded.aggressiveness, .eager)
+        XCTAssertTrue(decoded.paused)
+        let loaded = AppSettings.load(storedJSON: Data(json.utf8))
+        XCTAssertTrue(loaded.fastBoundary)
+        XCTAssertTrue(loaded.wholeSwap)
+    }
+
+    func testANonsenseValueFallsBackToTheDefault() throws {
+        let json = #"{"fastBoundary": "sometimes", "wholeSwap": 3, "paused": true}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        XCTAssertTrue(decoded.fastBoundary)
+        XCTAssertTrue(decoded.wholeSwap)
+        XCTAssertTrue(decoded.paused)
+    }
+
+    /// Switched off by the user, each stays off — on its own, without taking
+    /// the other with it.
+    func testAnExplicitFalseRoundTripsAsFalse() throws {
+        var fastOff = AppSettings.defaults
+        fastOff.fastBoundary = false
+        let fastData = try encode(fastOff)
+        XCTAssertTrue(String(decoding: fastData, as: UTF8.self).contains("\"fastBoundary\":false"))
+        XCTAssertFalse(try JSONDecoder().decode(AppSettings.self, from: fastData).fastBoundary)
+        XCTAssertFalse(AppSettings.load(storedJSON: fastData).fastBoundary)
+        XCTAssertTrue(AppSettings.load(storedJSON: fastData).wholeSwap)
+
+        var swapOff = AppSettings.defaults
+        swapOff.wholeSwap = false
+        let swapData = try encode(swapOff)
+        XCTAssertTrue(String(decoding: swapData, as: UTF8.self).contains("\"wholeSwap\":false"))
+        XCTAssertFalse(try JSONDecoder().decode(AppSettings.self, from: swapData).wholeSwap)
+        XCTAssertFalse(AppSettings.load(storedJSON: swapData).wholeSwap)
+        XCTAssertTrue(AppSettings.load(storedJSON: swapData).fastBoundary)
+
+        let handWritten = #"{"fastBoundary": false, "wholeSwap": false}"#
+        let decoded = AppSettings.load(storedJSON: Data(handWritten.utf8))
+        XCTAssertFalse(decoded.fastBoundary)
+        XCTAssertFalse(decoded.wholeSwap)
+    }
+
+    func testBothOnRoundTrip() throws {
+        let data = try encode(AppSettings.defaults)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains("\"fastBoundary\":true"), text)
+        XCTAssertTrue(text.contains("\"wholeSwap\":true"), text)
+        XCTAssertTrue(AppSettings.load(storedJSON: data).fastBoundary)
+        XCTAssertTrue(AppSettings.load(storedJSON: data).wholeSwap)
+    }
+
     /// The exact seed lists, spelled out. A typo in a bundle identifier is a
     /// silent loss of protection, and these are the identifiers the plan names.
     func testSeedListsAreExactlyTheDocumentedBundleIdentifiers() {

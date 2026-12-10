@@ -178,6 +178,71 @@ final class CLIStatusTests: XCTestCase {
             "nothing running: the saved value")
     }
 
+    func testTheFastCorrectionLineReportsTheRunningCopysSetting() {
+        var applied = AppSettings.defaults
+        applied.fastBoundary = false
+
+        XCTAssertEqual(
+            value(of: "fast correction", in: text(snapshot: snapshot(settings: applied))), "no")
+        XCTAssertEqual(value(of: "fast correction", in: text(snapshot: snapshot())), "yes")
+        XCTAssertEqual(
+            value(of: "fast correction", in: text(running: false, snapshot: nil, stored: applied)),
+            "no", "nothing running: the saved value")
+        XCTAssertFalse(text(snapshot: snapshot()).contains("experimental"))
+    }
+
+    func testTheOneStepReplaceLineReportsTheRunningCopysSetting() {
+        var applied = AppSettings.defaults
+        applied.wholeSwap = false
+
+        XCTAssertEqual(
+            value(of: "one-step replace", in: text(snapshot: snapshot(settings: applied))), "no")
+        XCTAssertEqual(value(of: "one-step replace", in: text(snapshot: snapshot())), "yes")
+        XCTAssertEqual(
+            value(of: "one-step replace", in: text(running: false, snapshot: nil, stored: applied)),
+            "no", "nothing running: the saved value")
+    }
+
+    // MARK: - Latency
+
+    func testLatencySaysSoWhenNothingIsRunning() {
+        let printed = CLIConfig.latencyText(running: false, snapshot: nil)
+        XCTAssertTrue(printed.contains("not running"), printed)
+        XCTAssertTrue(printed.contains("no latency samples"), printed)
+    }
+
+    func testLatencySaysSoWhenTheRunningCopyDoesNotAnswer() {
+        let printed = CLIConfig.latencyText(running: true, snapshot: nil)
+        XCTAssertTrue(printed.contains("did not answer"), printed)
+    }
+
+    func testLatencySaysSoWhenTheRunningCopyPredatesIt() {
+        let printed = CLIConfig.latencyText(running: true, snapshot: snapshot(appVersion: "0.9.0"))
+        XCTAssertTrue(printed.contains("does not record latency"), printed)
+    }
+
+    func testLatencyWithNoSamplesSaysSoPlainly() {
+        var running = snapshot()
+        running.latency = LatencySummary(samples: [], capacity: LatencyRecorder.defaultCapacity)
+        XCTAssertEqual(
+            CLIConfig.latencyText(running: true, snapshot: running), LatencySummary.emptyText)
+    }
+
+    func testLatencyPrintsTheRunningCopysSummary() {
+        let recorder = LatencyRecorder()
+        recorder.record(
+            LatencySample(
+                path: .automatic, trigger: .boundary, outcome: .applied,
+                durations: LatencyDurations(response: 95)))
+        var running = snapshot()
+        running.latency = recorder.summary()
+
+        let printed = CLIConfig.latencyText(running: true, snapshot: running)
+
+        XCTAssertTrue(printed.contains("automatic · boundary"), printed)
+        XCTAssertTrue(printed.contains("applied 1"), printed)
+    }
+
     /// And when the two disagree the screen says so, because that is a state
     /// with a cause worth chasing: a write that never reached the app, or a copy
     /// that has not reloaded.

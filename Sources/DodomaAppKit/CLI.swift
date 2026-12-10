@@ -12,6 +12,8 @@ public enum CLI {
         case decide(text: String?, language: String?, aggressiveness: String?, confident: String?)
         case eval(path: String?, aggressiveness: String?, confident: String?)
         case status
+        /// How long recent corrections took, from the running copy's memory.
+        case latency
         case config
         case set(key: String?, value: String?)
         case policy(bundleID: String?, mode: String?)
@@ -63,6 +65,8 @@ public enum CLI {
 
         Configuration
           --status                     every setting, permission and list, in full
+          --latency                    how long the running copy's recent
+                                       corrections took, per path and trigger
           --config                     the same thing as JSON, for scripts and diffs
           --quit                       stop the running copy, letting it save the
                                        words it learned on the way out
@@ -118,6 +122,8 @@ public enum CLI {
                                            buffer is dropped
           learn                            yes | no                   yes
           spelling                         yes | no                   yes
+          fastBoundary                     yes | no                   yes
+          wholeSwap                        yes | no                   yes
           debugLogging                     yes | no                   no
           defaultPolicy                    normal | suggestOnly       normal
                                            | off
@@ -176,6 +182,10 @@ public enum CLI {
           harf --set idle 5                  forget it sooner after you stop
           harf --set learn off               stop remembering words, erase the file
           harf --set spelling off            stop offering spelling corrections
+          harf --set fastBoundary off        wait for a one-second pause before
+                                             correcting, the more cautious timing
+          harf --set wholeSwap off           always erase and retype a word rather
+                                             than replace it in one step
           harf --set defaultPolicy off       an allowlist: silent everywhere but
                                              the apps you then set to normal
           harf --policy com.apple.Terminal off
@@ -221,6 +231,8 @@ public enum CLI {
                              confident: value(after: "--confident"))
             case "--status":
                 return .status
+            case "--latency":
+                return .latency
             case "--config":
                 return .config
             case "--set":
@@ -390,6 +402,8 @@ public enum CLI {
             return eval(path, aggressiveness: aggressiveness, confident: confident)
         case .status:
             return CLIConfig.status(SettingsStore(), lexicon: sharedLexicon())
+        case .latency:
+            return CLIConfig.latency()
         case .config:
             return CLIConfig.dump(SettingsStore())
         case .set(let key, let value):

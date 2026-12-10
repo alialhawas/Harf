@@ -121,6 +121,13 @@ public final class TypingSession {
 
     public var isBufferEmpty: Bool { buffer.isEmpty }
 
+    /// The buffered keys, for telling one buffer state from another. In
+    /// memory only, like the buffer itself.
+    public var bufferKeys: [CapturedKey] { buffer.keys }
+
+    /// What the newest buffered key produced, or nil for an empty buffer.
+    public var lastKeyText: String? { buffer.lastKey?.producedText }
+
     /// True once the user has been quiet for `triggerDelay`.
     ///
     /// Pure, and inclusive at the boundary: a timer scheduled exactly

@@ -148,6 +148,50 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(reloaded().spellingSuggestions, "a bad value changes nothing")
     }
 
+    func testFastBoundaryStartsOnAndSwitchingItOffPersists() {
+        let store = makeStore()
+        XCTAssertTrue(store.fastBoundary)
+
+        store.setFastBoundary(false)
+
+        XCTAssertFalse(store.fastBoundary)
+        XCTAssertFalse(reloaded().fastBoundary)
+        XCTAssertTrue(reloaded().wholeSwap, "independent of the one-step replacement")
+    }
+
+    func testTheShellSwitchesFastBoundaryOnAndOff() {
+        let store = makeStore()
+
+        XCTAssertEqual(CLIConfig.set("fastBoundary", "off", store: store), 0)
+        XCTAssertFalse(reloaded().fastBoundary)
+        XCTAssertEqual(CLIConfig.set("fastBoundary", "sometimes", store: store), 2)
+        XCTAssertFalse(reloaded().fastBoundary, "a bad value changes nothing")
+        XCTAssertEqual(CLIConfig.set("fastBoundary", "on", store: store), 0)
+        XCTAssertTrue(reloaded().fastBoundary)
+    }
+
+    func testWholeSwapStartsOnAndSwitchingItOffPersists() {
+        let store = makeStore()
+        XCTAssertTrue(store.wholeSwap)
+
+        store.setWholeSwap(false)
+
+        XCTAssertFalse(store.wholeSwap)
+        XCTAssertFalse(reloaded().wholeSwap)
+        XCTAssertTrue(reloaded().fastBoundary, "independent of the fast correction")
+    }
+
+    func testTheShellSwitchesWholeSwapOnAndOff() {
+        let store = makeStore()
+
+        XCTAssertEqual(CLIConfig.set("wholeSwap", "no", store: store), 0)
+        XCTAssertFalse(reloaded().wholeSwap)
+        XCTAssertEqual(CLIConfig.set("wholeSwap", "sometimes", store: store), 2)
+        XCTAssertFalse(reloaded().wholeSwap, "a bad value changes nothing")
+        XCTAssertEqual(CLIConfig.set("wholeSwap", "on", store: store), 0)
+        XCTAssertTrue(reloaded().wholeSwap)
+    }
+
     // MARK: - Change notification
 
     func testEveryWriteNotifiesWithThePersistedValue() {
