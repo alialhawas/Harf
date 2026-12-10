@@ -417,6 +417,16 @@ final class FixEngine: FixApplying {
             progress.insertedUTF16Units += chunk.utf16.count
         }
 
+        // A spelling fix was typed under the right layout, and selecting it
+        // again is not free: the system announces every selection back to the
+        // app as an input-source change.
+        guard fix.kind == .layout else {
+            Log.fix.info(
+                "fix applied: deleted \(progress.deletedClusters, privacy: .public), inserted \(progress.insertedUTF16Units, privacy: .public) UTF-16 units, layout unchanged"
+            )
+            return .success(progress)
+        }
+
         // Only now: the text was injected as unicode, so it does not depend on
         // the active layout, but the *next* thing the user types does.
         if let error = machine.selectLayout(fix.targetLayoutID) {

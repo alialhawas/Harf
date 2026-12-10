@@ -80,6 +80,23 @@ public struct DecisionSnapshot: Equatable, Hashable, Sendable {
             evaluatedAt: evaluatedAt)
     }
 
+    /// A spelling correction on offer.
+    ///
+    /// There is no region and there are no layout scores — the layout detector
+    /// found nothing, which is the only time spelling is asked — so the scores
+    /// stay at zero and `reason` names the kind instead. The region shown is
+    /// the span the fix replaces.
+    public static func spelling(
+        _ fix: Fix, policy: AppPolicy, bundleID: String?, duration: TimeInterval,
+        evaluatedAt: TimeInterval
+    ) -> DecisionSnapshot {
+        DecisionSnapshot(
+            verdict: "suggest", reason: "spelling", regionText: fix.replacedText,
+            policy: policy.rawValue, bundleID: bundleID, deleteCount: fix.deleteCount,
+            insertText: fix.insertText, durationMillis: duration * 1000,
+            evaluatedAt: evaluatedAt)
+    }
+
     /// The evaluation that never ran because the frontmost app is not allowed.
     public static func skipped(
         reason: String, policy: AppPolicy, bundleID: String?, evaluatedAt: TimeInterval

@@ -233,6 +233,20 @@ make `--status` lie.
 | 122 | With Harf running, type a few sentences of ordinary English first (so there are words part-way to being learned), then run `harf --words add kubectl --lang en` | The command prints `Harf is running and has taken the change.` and no warning about quitting anything. Type `kubectl` in TextEdit on the wrong layout within the next second or two: it is treated as a word this user writes. Wait a minute, run `harf --words list --lang en` again: `kubectl` is still there, and the words that were on the way have kept their counts | ★ |
 | 123 | Repeat row 122 with `harf --words remove kubectl --lang en`, then wait a full minute and run `harf --words list --lang en`; then `harf --words clear` and wait another minute | The word stays removed and `clear` stays cleared — neither comes back when the running copy next writes the file. This is the whole point: before, the running copy's own save undid any of the three within about twenty seconds | ★ |
 
+## L. Spelling suggestions
+
+Rows added with the spelling suggestions. The decision and the wiring are
+covered headlessly against a fake spell checker; what only hardware can show is
+the real `NSSpellChecker` answering in time, and the card in front of a real
+application.
+
+| # | Do | Expect | ★ |
+| --- | --- | --- | --- |
+| 124 | With the English layout selected, type `this is wierd ` in TextEdit and wait a second | A card offers `weird `. Nothing is rewritten until you press ⇥; after ⇥ the word is corrected, the space after it is still there, and **the input source does not change**. `make logs` names neither word | ★ |
+| 125 | Repeat row 124, accept, then press ⌘⌥Z; type `so wierd ` again | The undo puts `wierd ` back without switching layout. The retyped word gets no card for a minute; dismiss a card with Esc and the same holds | |
+| 126 | Type `I met Wierd `, then `teh `, then `hgsghl ` | No spelling card for the first two (a name mid-sentence, under four letters). The third is the layout fix it always was — the spell checker is never consulted for a wrong-layout run | |
+| 127 | `harf --set spelling off`, then repeat row 124; `harf --status` | No card. `--status` reads `spelling         no`. `harf --set spelling on` brings it back without a restart | |
+
 ---
 
 ## Superseded rows, and why

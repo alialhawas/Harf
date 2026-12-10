@@ -86,6 +86,7 @@ final class SettingsStore {
     var bufferCapacity: Int { settings.bufferCapacity }
     var idleTimeout: Double { settings.idleTimeout }
     var learnVocabulary: Bool { settings.learnVocabulary }
+    var spellingSuggestions: Bool { settings.spellingSuggestions }
 
     var paused: Bool { settings.paused }
 
@@ -181,6 +182,10 @@ final class SettingsStore {
 
     func setLearnVocabulary(_ enabled: Bool) {
         mutate { $0.learnVocabulary = enabled }
+    }
+
+    func setSpellingSuggestions(_ enabled: Bool) {
+        mutate { $0.spellingSuggestions = enabled }
     }
 
     func setConfidentScore(_ score: Double?) {

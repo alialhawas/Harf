@@ -108,8 +108,10 @@ final class FakeFixEngine: FixApplying {
         duringApply?()
         completion(result)
         // Only a sequence that got as far as switching the layout announces
-        // one, which is the successful one.
-        if case .success = result { afterApply?(fix) }
+        // one, which is the successful one — and a spelling fix never switches
+        // it, so it never announces one either. `FixEngineTests` holds the real
+        // engine to the same rule.
+        if case .success = result, fix.kind == .layout { afterApply?(fix) }
     }
 
     func copySelection(in bundleID: String?, completion: @escaping (CopyResult) -> Void) {
@@ -234,6 +236,46 @@ final class FakeFocusOracle: FocusInspecting {
     }
 }
 
+/// The spell checker, answering from a table.
+///
+/// The real one is the system's, which differs between machines and macOS
+/// releases and has to be asked on the main thread; what is under test here is
+/// the pipeline's handling of an answer, not the answer.
+final class FakeSpelling: SpellingSource {
+    private let lock = NSLock()
+    private var table: [String: [String]] = [:]
+    private var asked: [String] = []
+
+    /// Run on the main thread, inside the ask and before it is answered. The
+    /// only way to reproduce a keystroke landing between the question and the
+    /// answer, which is the race the input serial exists for.
+    var beforeAnswering: (() -> Void)?
+
+    /// Words not in the table are spelled correctly.
+    func misspell(_ word: String, guesses: [String]) {
+        lock.lock()
+        table[word] = guesses
+        lock.unlock()
+    }
+
+    /// Every word the pipeline asked about, in order.
+    var questions: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked
+    }
+
+    func guesses(for word: String, language: Language) -> [String]? {
+        XCTAssertTrue(Thread.isMainThread, "the spell checker is asked off the main thread")
+        lock.lock()
+        asked.append(word)
+        let answer = table[word]
+        lock.unlock()
+        beforeAnswering?()
+        return answer
+    }
+}
+
 /// The system-wide secure input flag, without the system.
 final class FakeSecureInput: SecureInputReading {
     private let lock = NSLock()
@@ -266,6 +308,7 @@ final class FakeSecureInput: SecureInputReading {
 final class PipelineHarness {
     let engine = FakeFixEngine()
     let oracle = FakeFocusOracle()
+    let spelling = FakeSpelling()
     let secureInput = FakeSecureInput()
     let suggestionState = SuggestionState()
     let cardFrames = CardFrames()
@@ -316,7 +359,8 @@ final class PipelineHarness {
             cardFrames: cardFrames,
             lexicon: lexicon,
             fixEngine: engine,
-            focus: oracle)
+            focus: oracle,
+            spelling: spelling)
 
         // The layouts a flip renders through. The real cache is populated from
         // the input sources enabled on whichever machine runs the suite, so
@@ -339,8 +383,8 @@ final class PipelineHarness {
         // Main thread, like the card controller that normally receives it.
         pipeline.onFlipApplied = { [weak self] flip, _ in self?.append(flip: flip) }
 
-        // Every applied fix ends by switching the keyboard layout, and the app
-        // hears that back. On by default, because a fix that does not announce
+        // Every applied layout fix ends by switching the keyboard layout, and
+        // the app hears that back. On by default, because a fix that does not announce
         // its own layout switch is not a fix any user will ever perform.
         engine.afterApply = { [weak self] fix in
             self?.noteLayoutSwitch(fix.targetLayoutID)

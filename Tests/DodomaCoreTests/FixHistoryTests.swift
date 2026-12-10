@@ -93,6 +93,32 @@ final class InverseFixTests: XCTestCase {
             Canonical.fix.inverted.deleteCount, Canonical.fix.inverted.replacedText.count,
             "the Fix contract, point 2")
     }
+
+    /// A fix built the way every caller built one before kinds existed is a
+    /// layout fix, and so is its inverse.
+    func testALayoutFixStaysALayoutFixBothWays() {
+        XCTAssertEqual(Canonical.fix.kind, .layout)
+        XCTAssertEqual(Canonical.fix.inverted.kind, .layout)
+    }
+
+    /// The applier decides whether to select a layout from the kind, so an
+    /// undo that forgot it would switch the layout on the way back from a
+    /// correction that never switched it on the way in.
+    func testASpellingFixStaysASpellingFixAndKeepsTheLayout() {
+        let spelling = Fix(
+            deleteCount: 6, insertText: "weird ", targetLayoutID: Canonical.english,
+            sourceLayoutID: Canonical.english, replacedText: "wierd ", capsMode: .asTyped,
+            kind: .spelling)
+
+        let inverse = spelling.inverted
+
+        XCTAssertEqual(inverse.kind, .spelling)
+        XCTAssertEqual(inverse.targetLayoutID, Canonical.english)
+        XCTAssertEqual(inverse.sourceLayoutID, Canonical.english)
+        XCTAssertEqual(inverse.insertText, "wierd ")
+        XCTAssertEqual(inverse.replacedText, "weird ")
+        XCTAssertEqual(inverse.inverted, spelling)
+    }
 }
 
 final class FixHistoryTests: XCTestCase {

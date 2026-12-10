@@ -125,6 +125,29 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(reloaded().debugLogging)
     }
 
+    func testSpellingSuggestionsStartOnAndSwitchingThemOffPersists() {
+        let store = makeStore()
+        XCTAssertTrue(store.spellingSuggestions)
+
+        store.setSpellingSuggestions(false)
+
+        XCTAssertFalse(store.spellingSuggestions)
+        XCTAssertFalse(reloaded().spellingSuggestions)
+    }
+
+    /// `--set spelling` writes the same field the settings window does, under
+    /// either spelling of the key.
+    func testTheShellSwitchesSpellingSuggestionsOffAndOn() {
+        let store = makeStore()
+
+        XCTAssertEqual(CLIConfig.set("spelling", "off", store: store), 0)
+        XCTAssertFalse(reloaded().spellingSuggestions)
+        XCTAssertEqual(CLIConfig.set("spellingSuggestions", "yes", store: store), 0)
+        XCTAssertTrue(reloaded().spellingSuggestions)
+        XCTAssertEqual(CLIConfig.set("spelling", "sometimes", store: store), 2)
+        XCTAssertTrue(reloaded().spellingSuggestions, "a bad value changes nothing")
+    }
+
     // MARK: - Change notification
 
     func testEveryWriteNotifiesWithThePersistedValue() {

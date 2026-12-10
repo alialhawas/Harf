@@ -17,6 +17,10 @@ extension Fix {
     /// `capsMode` is carried over unchanged. It describes how the alternate
     /// rendering was produced and has no meaning for text that is simply being
     /// replayed, but dropping it would mean inventing a value.
+    ///
+    /// `kind` is carried over too, and has to be: undoing a spelling fix is
+    /// still a spelling fix, and the applier reads the kind — not the two
+    /// layout identifiers — to decide whether to select a layout at the end.
     public var inverted: Fix {
         Fix(
             deleteCount: insertText.count,
@@ -24,7 +28,8 @@ extension Fix {
             targetLayoutID: sourceLayoutID,
             sourceLayoutID: targetLayoutID,
             replacedText: insertText,
-            capsMode: capsMode)
+            capsMode: capsMode,
+            kind: kind)
     }
 }
 

@@ -13,7 +13,9 @@ layout. Typing Arabic while the US layout is active — or English while Arabic
 is — produces mojibake such as `hgsghl` instead of `السلام`. Harf watches what
 you type, notices when a word only makes sense under the other layout, deletes
 what is on screen and types the correction in its place, switching the keyboard
-layout as it goes.
+layout as it goes. When the layout was right and an English word is simply
+misspelt, it offers the correction on a card instead, and never applies it
+unasked.
 
 It runs as a background agent with no Dock icon, makes no network request unless
 you explicitly ask it to check for a new version, and keeps everything it
@@ -93,6 +95,15 @@ digits, an email address or a path, a word that is legitimate in both languages
 — Harf acts. How much better "far better" has to be is the **aggressiveness**
 setting. A clear win is rewritten silently; a narrower one is offered as a
 suggestion card next to the caret; anything else is ignored and forgotten.
+
+Only when the layout check found nothing does Harf look at spelling, and only at
+the last English word you finished with a space. If it is at least four letters,
+plain lower case (or capitalised at the start of a sentence), unknown to the word
+list and to your own vocabulary, and the macOS spell checker — on the machine,
+asked in English explicitly — has a guess one edit away that the word list does
+know, the guess is offered on the same card. A spelling card is never applied
+without you, never switches the layout, and ⌘⌥Z takes an accepted one back. A
+word that was offered a correction is not counted toward your vocabulary.
 
 ## Install
 
@@ -452,8 +463,8 @@ command.
 
 ### Settings
 
-**General** — aggressiveness, with a line explaining each level; the pause
-switch; start at login; and debug logging, which is the only switch that lets
+**General** — aggressiveness, with a line explaining each level; spelling
+suggestions, on by default; the pause switch; start at login; and debug logging, which is the only switch that lets
 typed text reach `os_log`, under the `decision` category. It is off by default,
 and switching it off here also clears the `defaults write` override described
 under Troubleshooting.
@@ -552,6 +563,8 @@ What can be learned is deliberately narrow:
   both layouts, scored them, and concluded the text already reads as the
   language it is in. A run that produced a candidate teaches nothing, however it
   was resolved — so wrong-layout text cannot promote itself into the dictionary.
+- **Not a word offered a spelling correction.** Ten typos of the same word
+  would otherwise teach the typo, and it would never be flagged again.
 - **Nothing under three letters**, which is noise rather than vocabulary.
 - **Each language separately.** A word learned while writing English is never
   credited to Arabic.
@@ -762,6 +775,7 @@ Harf 1.0.1
   buffer           200 keystrokes
   idle             10s, then the buffer is dropped
   learning words   yes
+  spelling         yes
   debug logging    no
 
   default policy   normal   (every app not listed below)
@@ -805,6 +819,7 @@ harf --set confident 70            fix short words scoring 70% or better
 harf --set buffer 60               hold fewer keystrokes in memory
 harf --set idle 5                  drop them after 5s of silence
 harf --set learn off               stop learning words, erase the file
+harf --set spelling off            stop offering spelling corrections
 harf --set defaultPolicy off       an allowlist: silent everywhere except the
                                    apps you then set to normal
 harf --policy com.apple.Terminal off
@@ -819,6 +834,7 @@ harf --words add kubectl --lang en
 | `buffer` | 20–500 keystrokes | `200` |
 | `idle` | seconds before the buffer is dropped | `10` |
 | `learn` | `yes` / `no` | `yes` |
+| `spelling` | `yes` / `no` | `yes` |
 | `debugLogging` | `yes` / `no` | `no` |
 | `defaultPolicy` | `normal` / `suggestOnly` / `off` | `normal` |
 

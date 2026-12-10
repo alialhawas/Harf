@@ -149,6 +149,7 @@ enum CLIConfig {
         lines.append("  buffer           \(effective.bufferCapacity) keystrokes")
         lines.append("  idle             \(Int(effective.idleTimeout))s, then the buffer is dropped")
         lines.append("  learning words   \(mark(effective.learnVocabulary))")
+        lines.append("  spelling         \(mark(effective.spellingSuggestions))")
         lines.append("  debug logging    \(mark(effective.debugLogging))")
         lines.append("")
 
@@ -346,6 +347,9 @@ enum CLIConfig {
         case "learn", "learnVocabulary":
             guard let on = boolean(raw) else { return badBool(key, raw) }
             store.setLearnVocabulary(on)
+        case "spelling", "spellingSuggestions":
+            guard let on = boolean(raw) else { return badBool(key, raw) }
+            store.setSpellingSuggestions(on)
         case "defaultPolicy":
             guard let policy = AppPolicy(rawValue: raw) else { return badPolicy(raw) }
             store.setDefaultPolicy(policy)
@@ -359,7 +363,7 @@ enum CLIConfig {
     /// Named so a test can hold it to the same list the switch above accepts.
     static func unknownKeyMessage(_ key: String) -> String {
         "--set: unknown key '\(key)'. Known keys: paused, sensitivity, confident, "
-            + "buffer, idle, learn, debugLogging, defaultPolicy"
+            + "buffer, idle, learn, spelling, debugLogging, defaultPolicy"
     }
 
     // MARK: - Verify-before-delete skip list

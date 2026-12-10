@@ -49,6 +49,51 @@ final class SettingsTests: XCTestCase {
         XCTAssertNil(AppSettings.load(storedJSON: try encode(stored)).confidentScore)
     }
 
+    /// On for a fresh install. It only ever offers a card, so there is nothing
+    /// to protect an upgrade from either.
+    func testSpellingSuggestionsAreOnByDefault() {
+        XCTAssertTrue(AppSettings.defaults.spellingSuggestions)
+        XCTAssertTrue(AppSettings().spellingSuggestions)
+    }
+
+    /// A blob written before the setting existed decodes with it on, and
+    /// nothing else in the blob is lost to the missing key.
+    func testAStoredBlobWithoutTheSpellingKeyDecodesWithItOn() throws {
+        let json = """
+            {
+              "schemaVersion": 1,
+              "aggressiveness": "eager",
+              "learnVocabulary": false,
+              "paused": true
+            }
+            """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+
+        XCTAssertTrue(decoded.spellingSuggestions)
+        XCTAssertFalse(decoded.learnVocabulary)
+        XCTAssertEqual(decoded.aggressiveness, .eager)
+        XCTAssertTrue(decoded.paused)
+        XCTAssertTrue(AppSettings.load(storedJSON: Data(json.utf8)).spellingSuggestions)
+    }
+
+    func testANonsenseSpellingValueFallsBackToOn() throws {
+        let json = #"{"spellingSuggestions": "sometimes", "paused": true}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        XCTAssertTrue(decoded.spellingSuggestions)
+        XCTAssertTrue(decoded.paused)
+    }
+
+    func testSpellingSuggestionsOffRoundTrips() throws {
+        var settings = AppSettings.defaults
+        settings.spellingSuggestions = false
+
+        let data = try encode(settings)
+        XCTAssertTrue(
+            String(decoding: data, as: UTF8.self).contains("\"spellingSuggestions\":false"))
+        XCTAssertFalse(try JSONDecoder().decode(AppSettings.self, from: data).spellingSuggestions)
+        XCTAssertFalse(AppSettings.load(storedJSON: data).spellingSuggestions)
+    }
+
     /// The exact seed lists, spelled out. A typo in a bundle identifier is a
     /// silent loss of protection, and these are the identifiers the plan names.
     func testSeedListsAreExactlyTheDocumentedBundleIdentifiers() {

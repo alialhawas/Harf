@@ -186,6 +186,11 @@ final class SettingsModel: ObservableObject {
         accept(store.settings)
     }
 
+    func setSpellingSuggestions(_ enabled: Bool) {
+        store.setSpellingSuggestions(enabled)
+        accept(store.settings)
+    }
+
     func setDefaultPolicy(_ policy: AppPolicy) {
         store.setDefaultPolicy(policy)
         accept(store.settings)
@@ -392,6 +397,18 @@ private struct GeneralTab: View {
             Divider()
 
             Section {
+                Toggle("Suggest spelling corrections", isOn: spellingSuggestions)
+                Text("When nothing was typed in the wrong layout, a misspelt English word "
+                    + "gets a card with the correction. Never applied without you: ⇥ accepts, "
+                    + "and ⌘⌥Z puts the word back.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Section {
                 Toggle("Pause Harf", isOn: paused)
                 Text("Nothing is buffered, evaluated or rewritten while this is on. "
                     + "The same switch as ⌘⌥P and the menu item.")
@@ -451,6 +468,12 @@ private struct GeneralTab: View {
 
     private var paused: Binding<Bool> {
         Binding(get: { model.settings.paused }, set: { model.setPaused($0) })
+    }
+
+    private var spellingSuggestions: Binding<Bool> {
+        Binding(
+            get: { model.settings.spellingSuggestions },
+            set: { model.setSpellingSuggestions($0) })
     }
 
     private var debugLogging: Binding<Bool> {
@@ -542,9 +565,9 @@ private struct VocabularyTab: View {
             Text("The bundled word lists come from subtitles, so the words you use at work "
                 + "score as nonsense. Harf counts the words it sees you type and keeps "
                 + "them at \(UserLexicon.promotionThreshold) sightings, which stops your own "
-                + "vocabulary from dragging a reading down. It counts typos too — it can "
-                + "only tell wrong layout from right, not right spelling from wrong — so "
-                + "this is the list to prune.")
+                + "vocabulary from dragging a reading down. It can still count typos — a "
+                + "word it offered a spelling correction for is skipped, one the spell "
+                + "checker had no close guess for is not — so this is the list to prune.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

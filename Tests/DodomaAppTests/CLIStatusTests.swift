@@ -166,6 +166,18 @@ final class CLIStatusTests: XCTestCase {
         XCTAssertEqual(value(of: "sensitivity", in: printed), "eager")
     }
 
+    func testTheSpellingLineReportsTheRunningCopysSetting() {
+        var applied = AppSettings.defaults
+        applied.spellingSuggestions = false
+
+        XCTAssertEqual(
+            value(of: "spelling", in: text(snapshot: snapshot(settings: applied))), "no")
+        XCTAssertEqual(value(of: "spelling", in: text(snapshot: snapshot())), "yes")
+        XCTAssertEqual(
+            value(of: "spelling", in: text(running: false, snapshot: nil, stored: applied)), "no",
+            "nothing running: the saved value")
+    }
+
     /// And when the two disagree the screen says so, because that is a state
     /// with a cause worth chasing: a write that never reached the app, or a copy
     /// that has not reloaded.

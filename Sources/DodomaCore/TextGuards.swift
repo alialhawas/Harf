@@ -181,6 +181,23 @@ public enum TextGuards {
         return GuardResult(vetoes: vetoes)
     }
 
+    /// The guards that say `text` is not prose, without the two that only weigh
+    /// the evidence for a layout reading.
+    ///
+    /// `shortSingleToken` and `currentLangCoverage` are statements about how
+    /// much a layout comparison has to go on, and a spelling correction is not
+    /// a layout comparison: it is always one short token, and it always reads
+    /// as the language it was typed in. Everything else — a path, an address,
+    /// digits, an identifier, mixed script, a recent undo — means the same thing
+    /// for either kind of fix, and any one of them is enough to leave the text
+    /// alone.
+    public static func proseVetoes(
+        _ text: String, recentlyUndone: Set<String> = []
+    ) -> GuardResult {
+        let all = evaluate(text, currentModel: nil, recentlyUndone: recentlyUndone)
+        return GuardResult(vetoes: all.vetoes.filter { $0 != .shortSingleToken })
+    }
+
     private static func looksLikePath(_ token: String) -> Bool {
         var core = Substring(token)
         while let last = core.last, trailingPunctuation.contains(last) {

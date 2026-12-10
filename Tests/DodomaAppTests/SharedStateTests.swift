@@ -164,6 +164,18 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertEqual(MenuBarController.undoneText(""), "", "nothing has been fixed yet")
     }
 
+    /// The flash after a fix names a layout switch, and a spelling correction
+    /// makes none.
+    func testTheFlashForASpellingFixDoesNotClaimALayoutSwitch() {
+        let spelling = Fix(
+            deleteCount: 6, insertText: "weird ", targetLayoutID: Fixtures.english,
+            sourceLayoutID: Fixtures.english, replacedText: "wierd ", capsMode: .asTyped,
+            kind: .spelling)
+
+        XCTAssertFalse(MenuBarController.appliedFlash(for: spelling).contains("ع"))
+        XCTAssertTrue(MenuBarController.appliedFlash(for: Fixtures.fix).contains("ع"))
+    }
+
     /// The menu item and the Carbon registration describe the same chord in two
     /// different vocabularies, and a reader of either one has to be able to
     /// trust it matches the other.

@@ -35,6 +35,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// and dies with the process, so this is the one switch that decides
     /// whether anything you typed outlives the session.
     public var learnVocabulary: Bool
+    /// Whether a misspelt English word is offered a correction when the layout
+    /// detector found nothing to fix. Suggest-only: it never rewrites unasked.
+    public var spellingSuggestions: Bool
     /// Per-app overrides, keyed by exact (case-sensitive) bundle identifier.
     public var appPolicies: [String: AppPolicy]
     /// What an app with no entry in `appPolicies` gets.
@@ -63,6 +66,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         bufferCapacity: Int = TypedBuffer.defaultCapacity,
         idleTimeout: Double = BufferResetPolicy.idleTimeout,
         learnVocabulary: Bool = true,
+        spellingSuggestions: Bool = true,
         appPolicies: [String: AppPolicy] = PolicySeeds.table,
         defaultPolicy: AppPolicy = .normal,
         paused: Bool = false,
@@ -75,6 +79,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.bufferCapacity = bufferCapacity
         self.idleTimeout = idleTimeout
         self.learnVocabulary = learnVocabulary
+        self.spellingSuggestions = spellingSuggestions
         self.appPolicies = appPolicies
         self.defaultPolicy = defaultPolicy
         self.paused = paused
@@ -161,8 +166,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, aggressiveness, confidentScore, bufferCapacity, idleTimeout
-        case learnVocabulary, appPolicies, defaultPolicy, paused, debugLogging
-        case axVerifySkip
+        case learnVocabulary, spellingSuggestions, appPolicies, defaultPolicy, paused
+        case debugLogging, axVerifySkip
     }
 
     /// Field-by-field, each with its own fallback: an unreadable or unknown
@@ -185,6 +190,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             bufferCapacity: value(.bufferCapacity, TypedBuffer.defaultCapacity),
             idleTimeout: value(.idleTimeout, BufferResetPolicy.idleTimeout),
             learnVocabulary: value(.learnVocabulary, true),
+            spellingSuggestions: value(.spellingSuggestions, true),
             appPolicies: rawPolicies.compactMapValues(AppPolicy.init(rawValue:)),
             defaultPolicy: AppPolicy(rawValue: value(.defaultPolicy, "")) ?? .normal,
             paused: value(.paused, false),

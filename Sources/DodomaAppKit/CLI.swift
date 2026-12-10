@@ -117,6 +117,7 @@ public enum CLI {
           idle                             seconds before the         10
                                            buffer is dropped
           learn                            yes | no                   yes
+          spelling                         yes | no                   yes
           debugLogging                     yes | no                   no
           defaultPolicy                    normal | suggestOnly       normal
                                            | off
@@ -174,6 +175,7 @@ public enum CLI {
           harf --set buffer 60               hold less of what you type
           harf --set idle 5                  forget it sooner after you stop
           harf --set learn off               stop remembering words, erase the file
+          harf --set spelling off            stop offering spelling corrections
           harf --set defaultPolicy off       an allowlist: silent everywhere but
                                              the apps you then set to normal
           harf --policy com.apple.Terminal off

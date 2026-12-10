@@ -103,6 +103,8 @@ final class TypingPipeline {
     let lexicon: UserLexicon
 
     private let fixEngine: FixApplying
+    /// Asked on the main thread only; see `askSpelling`.
+    private let spelling: SpellingSource
     private let settings: SettingsStore
     private let frontmost: FrontmostAppTracker
     private let secureInput: SecureInputReading
@@ -201,6 +203,8 @@ final class TypingPipeline {
     ///   - fixEngine: the injector. Defaults to the real one; a test passes
     ///     something that does not post events into the tester's own windows.
     ///   - focus: the accessibility gate's oracle. Defaults to `focusOracle`.
+    ///   - spelling: where spelling corrections come from. Defaults to the
+    ///     system spell checker; a test passes one that answers from a table.
     init(
         settings: SettingsStore = .shared,
         frontmost: FrontmostAppTracker,
@@ -209,8 +213,10 @@ final class TypingPipeline {
         cardFrames: CardFrames,
         lexicon: UserLexicon? = nil,
         fixEngine: FixApplying? = nil,
-        focus: FocusInspecting? = nil
+        focus: FocusInspecting? = nil,
+        spelling: SpellingSource? = nil
     ) {
+        self.spelling = spelling ?? SystemSpelling()
         self.lexicon = lexicon ?? UserLexicon(url: UserLexicon.defaultURL())
         self.settings = settings
         self.frontmost = frontmost
@@ -726,7 +732,15 @@ final class TypingPipeline {
     /// something waiting to be corrected. A run that produced a candidate is
     /// never counted, however it was resolved, so wrong-layout text cannot
     /// teach itself into the dictionary.
-    private func learnVocabulary(from detection: Detector.Detection, using detector: Detector) {
+    ///
+    /// - Parameter misspelling: a word this evaluation offered to correct, in
+    ///   lower case, or nil. It is not counted. "Left alone" is true of it as
+    ///   far as the layout is concerned, and false in every sense that matters
+    ///   to a dictionary: ten typos of the same word would otherwise teach the
+    ///   typo, and from then on the spelling check would never flag it again.
+    private func learnVocabulary(
+        from detection: Detector.Detection, using detector: Detector, sparing misspelling: String?
+    ) {
         guard settings.learnVocabulary else { return }
         guard case .ignore = detection.decision, detection.region == nil else { return }
         // Not the whole buffer. With no candidate region there was no region to
@@ -745,7 +759,9 @@ final class TypingPipeline {
         // ordinary writing sitting on disk. The gap this exists to close is
         // the vocabulary the subtitle corpus lacks, so that is all it records:
         // what is missing, and how often it is used.
-        let unknown = model.vocabulary(in: text).filter { !model.isKnownWord($0) }
+        let unknown = model.vocabulary(in: text).filter {
+            !model.isKnownWord($0) && $0 != misspelling
+        }
         guard !unknown.isEmpty else { return }
         let promoted = lexicon.observe(unknown, language: detection.typedLanguage)
         lexicon.saveIfDue()
@@ -841,12 +857,6 @@ final class TypingPipeline {
         }
         let duration = Self.now() - started
 
-        // Not on the second pass. It is the same buffer the first evaluation
-        // already read, so counting its words again would be one pause in the
-        // typing masquerading as two sightings — and ten sightings is what a
-        // word needs to join this person's dictionary.
-        if !trailingTokenSettled { learnVocabulary(from: detection, using: detector) }
-
         let snapshot = DecisionSnapshot(
             detection: detection, policy: policy, bundleID: bundleID, duration: duration,
             evaluatedAt: now)
@@ -855,11 +865,141 @@ final class TypingPipeline {
         // is history: the next time that refusal comes round it is news again.
         skipLedger.clear()
 
+        // Spelling is only asked about text the layout detector left alone, so
+        // a layout candidate always wins — and never on the second pass, which
+        // is the same buffer read again rather than anything new.
+        if !trailingTokenSettled,
+           let candidate = spellingCandidate(
+               for: detection, detector: detector, policy: policy, bundleID: bundleID, at: now)
+        {
+            askSpelling(
+                about: candidate, detection: detection, detector: detector, snapshot: snapshot,
+                policy: policy, bundleID: bundleID, startedAt: started)
+            return
+        }
+
+        // Not on the second pass. It is the same buffer the first evaluation
+        // already read, so counting its words again would be one pause in the
+        // typing masquerading as two sightings — and ten sightings is what a
+        // word needs to join this person's dictionary.
+        if !trailingTokenSettled {
+            learnVocabulary(from: detection, using: detector, sparing: nil)
+        }
+
         // Deliberately not published or logged yet. The snapshot carries the
         // region — the user's own text — and the focused field has not been
         // checked. In a password field that text is a password, and §6(c) says
         // nothing is shown. `resolveGate` publishes it, or does not.
         beginGate(for: detection.decision, snapshot: snapshot, policy: policy, bundleID: bundleID)
+    }
+
+    // MARK: - Spelling
+
+    /// The last word, when everything the text alone can say about it allows a
+    /// spelling check, or nil. Queue-confined.
+    private func spellingCandidate(
+        for detection: Detector.Detection, detector: Detector, policy: AppPolicy,
+        bundleID: String?, at now: TimeInterval
+    ) -> SpellingDecision.Candidate? {
+        guard settings.spellingSuggestions else { return nil }
+        guard case .ignore = detection.decision, detection.region == nil else { return nil }
+        // A card turned down is held back by `offerSuggestion` for a minute, but
+        // that is the last step. Feeding it to the guard as well makes the
+        // decision itself `ignore`, so the spell checker is not asked about a
+        // word the user has already answered for.
+        let refused = undoSuppression.texts(bundleID: bundleID, at: now)
+            .union(suppression.texts(bundleID: bundleID, at: now))
+        guard
+            case .candidate(let candidate) = SpellingDecision.screen(
+                text: session.currentText, language: detection.typedLanguage,
+                model: detector.model(for: detection.typedLanguage), policy: policy,
+                recentlyUndone: refused)
+        else { return nil }
+        return candidate
+    }
+
+    /// Asks the spell checker about `candidate` on the main thread, and carries
+    /// on with the evaluation when the answer is back on this queue.
+    /// Queue-confined.
+    ///
+    /// The ask is part of the gate rather than a step before it: `isGating` is
+    /// held across the hop, so a keystroke arriving meanwhile does not start a
+    /// second evaluation, and the input serial taken here is what decides
+    /// whether the answer is still about the text in front of the caret. The
+    /// same two mechanisms, used the same way, as the accessibility round trip.
+    ///
+    /// Both hops are `async`, for the reason `refreshLayoutSelection` gives.
+    private func askSpelling(
+        about candidate: SpellingDecision.Candidate,
+        detection: Detector.Detection,
+        detector: Detector,
+        snapshot: DecisionSnapshot,
+        policy: AppPolicy,
+        bundleID: String?,
+        startedAt started: TimeInterval
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isGating, !isApplying else { return }
+        isGating = true
+        cancelTrigger()
+        let serial = inputs.current
+        let source = spelling
+        let language = detection.typedLanguage
+
+        DispatchQueue.main.async { [weak self] in
+            let guesses = source.guesses(for: candidate.lookup, language: language)
+            guard let self else { return }
+            self.queue.async {
+                self.resolveSpelling(
+                    guesses, candidate: candidate, detection: detection, detector: detector,
+                    snapshot: snapshot, policy: policy, bundleID: bundleID, startedAt: started,
+                    serial: serial)
+            }
+        }
+    }
+
+    private func resolveSpelling(
+        _ guesses: [String]?,
+        candidate: SpellingDecision.Candidate,
+        detection: Detector.Detection,
+        detector: Detector,
+        snapshot: DecisionSnapshot,
+        policy: AppPolicy,
+        bundleID: String?,
+        startedAt started: TimeInterval,
+        serial: UInt64
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard isGating else { return }
+        isGating = false
+
+        guard !inputs.hasMoved(since: serial) else {
+            // The answer is about a word that is no longer the last thing in
+            // front of the caret. The keystroke that moved the serial had its
+            // own trigger swallowed by `isGating`, hence the re-arm — the same
+            // line as every other abandon path.
+            Log.pipeline.debug("spelling check abandoned: input arrived while it was asked")
+            if !session.isBufferEmpty { armTrigger() }
+            return
+        }
+
+        let decision = SpellingDecision.decide(
+            candidate: candidate, guesses: guesses,
+            model: detector.model(for: detection.typedLanguage),
+            layoutID: detector.layout(for: detection.typedLanguage).sourceID)
+        learnVocabulary(
+            from: detection, using: detector,
+            sparing: decision.fix == nil ? nil : candidate.lookup)
+
+        guard let fix = decision.fix else {
+            beginGate(
+                for: detection.decision, snapshot: snapshot, policy: policy, bundleID: bundleID)
+            return
+        }
+        let spellingSnapshot = DecisionSnapshot.spelling(
+            fix, policy: policy, bundleID: bundleID, duration: Self.now() - started,
+            evaluatedAt: snapshot.evaluatedAt)
+        beginGate(for: decision, snapshot: spellingSnapshot, policy: policy, bundleID: bundleID)
     }
 
     /// The first condition, in safety order, that stops an evaluation from
@@ -1903,8 +2043,10 @@ final class TypingPipeline {
                 isStale: isStale,
                 completion: completion)
         } else {
+            let layout =
+                fix.kind == .layout ? "switch to \(fix.targetLayoutID)" : "keep the layout (spelling)"
             Log.fix.info(
-                "\(kind.description, privacy: .public): delete \(fix.deleteCount, privacy: .public) clusters, insert \(fix.insertText.count, privacy: .public), switch to \(fix.targetLayoutID, privacy: .public)"
+                "\(kind.description, privacy: .public): delete \(fix.deleteCount, privacy: .public) clusters, insert \(fix.insertText.count, privacy: .public), \(layout, privacy: .public)"
             )
             fixEngine.apply(fix, in: bundleID, isStale: isStale, completion: completion)
         }
