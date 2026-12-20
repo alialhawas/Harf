@@ -55,6 +55,7 @@ public final class UserLexicon: @unchecked Sendable {
     /// whichever side moved away from it is the side that changed.
     private var baseline: [String: Store] = [:]
     private var dirty = false
+    private var changes: UInt64 = 0
     private let url: URL?
 
     public init(url: URL? = nil) {
@@ -112,6 +113,13 @@ public final class UserLexicon: @unchecked Sendable {
             .map { (word: $0.key, count: $0.value) }
     }
 
+    /// Moves whenever anything `contains` answers from may have changed. A
+    /// verdict computed against one revision is not a verdict about another.
+    public var revision: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return changes
+    }
+
     public func manualWords(_ language: Language) -> [String] {
         lock.lock(); defer { lock.unlock() }
         return (stores[language.rawValue]?.manual ?? []).sorted()
@@ -154,6 +162,7 @@ public final class UserLexicon: @unchecked Sendable {
         if store.counts.count > Self.capacity { evict(&store) }
         stores[language.rawValue] = store
         dirty = true
+        changes &+= 1
         return promoted
     }
 
@@ -171,6 +180,7 @@ public final class UserLexicon: @unchecked Sendable {
         if !store.manual.contains(key) { store.manual.append(key) }
         stores[language.rawValue] = store
         dirty = true
+        changes &+= 1
     }
 
     /// Removes a word however it got there, so a mistakenly learned token can
@@ -183,6 +193,7 @@ public final class UserLexicon: @unchecked Sendable {
         store.counts[key] = nil
         stores[language.rawValue] = store
         dirty = true
+        changes &+= 1
     }
 
     /// Drops what counting learned about a word, leaving a hand-added entry
@@ -199,6 +210,7 @@ public final class UserLexicon: @unchecked Sendable {
         store.counts[key] = nil
         stores[language.rawValue] = store
         dirty = true
+        changes &+= 1
     }
 
     /// Drops the rarest half once the cap is hit.
@@ -281,6 +293,7 @@ public final class UserLexicon: @unchecked Sendable {
         stores = [:]
         baseline = [:]
         dirty = false
+        changes &+= 1
         let path = url
         lock.unlock()
         if let path { try? FileManager.default.removeItem(at: path) }
@@ -358,12 +371,14 @@ public final class UserLexicon: @unchecked Sendable {
             stores = [:]
             baseline = [:]
             dirty = false
+            changes &+= 1
             return true
         case .contents(let current):
             guard current != baseline else { return false }
             stores = Self.merge(mine: stores, base: baseline, theirs: current)
             baseline = current
             dirty = Self.persisted(stores) != current
+            changes &+= 1
             return true
         }
     }

@@ -54,6 +54,7 @@ final class CLIParseTests: XCTestCase {
     /// that talk to it the most have to keep parsing exactly as they did.
     func testStatusAndQuitStillParseWithNoExtraArguments() {
         XCTAssertEqual(CLI.parse(["--status"]), .status)
+        XCTAssertEqual(CLI.parse(["--latency"]), .latency)
         XCTAssertEqual(CLI.parse(["--quit"]), .quit)
         XCTAssertEqual(CLI.parse(["--status"], isBundled: false), .status)
     }

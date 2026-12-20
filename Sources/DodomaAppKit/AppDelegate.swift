@@ -72,9 +72,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             onboarding?.show()
         }
 
+        // Shared by the tap, which takes keystrokes out of the stream while a
+        // correction is written, and the pipeline, whose injector engages it.
+        let inputHold = InputHold(
+            onRelease: { cause, count in
+                Log.tap.debug(
+                    "released \(count, privacy: .public) held events (\(cause.rawValue, privacy: .public))")
+            },
+            post: EventTapController.repost)
         let pipeline = TypingPipeline(
             settings: settings, frontmost: frontmost, secureInput: secureInput,
-            suggestionState: suggestionState, cardFrames: cardFrames, lexicon: lexicon)
+            suggestionState: suggestionState, cardFrames: cardFrames, lexicon: lexicon,
+            hold: inputHold)
 
         // The panel borrows the pipeline's accessibility oracle rather than
         // making a second one: the caret lookup and the security check have to
@@ -180,9 +189,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // because it has to show what was actually persisted rather than what
         // its own control was set to, and because a change made from the menu
         // has to move the switch in an open window.
-        settings.onChange = { [weak pipeline, weak settingsWindow] updated in
+        settings.onChange = { [weak self, weak pipeline, weak settingsWindow] updated in
             pipeline?.apply(updated)
             settingsWindow?.settingsChanged(updated)
+            // The tap's event mask decides whether it can hold key-ups and
+            // modifier changes, so the switch restarts it.
+            self?.eventTap?.setHoldsInput(updated.fastBoundary)
         }
         // The third way the settings can change: `harf --set` in another
         // process. It writes the blob and asks this copy to re-read it over the
@@ -209,6 +221,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         RuntimeStatus.setVocabularyHandler { [weak self] in
             self?.lexicon.reloadSoon()
         }
+        // `harf --latency` reads the samples straight from the recorder, which
+        // has its own lock, so the port callback never waits on the pipeline.
+        RuntimeStatus.setLatencyProvider { [weak pipeline] in
+            pipeline?.latency.summary()
+                ?? LatencySummary(samples: [], capacity: LatencyRecorder.defaultCapacity)
+        }
         controller.onPauseChanged = { [weak self] _ in
             self?.refreshPermissions()
         }
@@ -228,6 +246,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         eventTap = EventTapController(
             queue: pipeline.queue,
             suggestion: suggestionState,
+            hold: inputHold,
+            holdsInput: settings.fastBoundary,
             onDegraded: { [weak self] in
                 DispatchQueue.main.async {
                     self?.tapDegraded = true
@@ -277,6 +297,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // into a half-torn-down pipeline.
         RuntimeStatus.setReloadHandler(nil)
         RuntimeStatus.setVocabularyHandler(nil)
+        RuntimeStatus.setLatencyProvider(nil)
 
         pollTimer?.invalidate()
         pollTimer = nil

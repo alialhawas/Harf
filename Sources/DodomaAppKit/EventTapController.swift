@@ -92,11 +92,14 @@ extension EventTapController {
 /// Owns the session-wide `CGEventTap` and pumps it on a dedicated run loop thread.
 ///
 /// The tap is very nearly a listener: every event is passed straight through
-/// unmodified, with exactly one exception. While a suggestion panel is on
-/// screen, the accept and dismiss keys are consumed, because they are the
-/// panel's keys for as long as it is up and letting a Tab through as well would
-/// move focus in the application underneath. Nothing else is ever consumed, and
-/// the exception switches itself off if the watchdog trips.
+/// unmodified, with two exceptions. While a suggestion panel is on screen, the
+/// accept and dismiss keys are consumed, because they are the panel's keys for
+/// as long as it is up and letting a Tab through as well would move focus in
+/// the application underneath. And with `holdsInput` on, the keyboard events
+/// that arrive while a correction is being written are taken out of the stream
+/// by `InputHold` and posted again, in order, once it is done — delayed, never
+/// dropped. The panel exception switches itself off if the watchdog trips;
+/// the hold lets go of everything whenever the tap is disabled or stopped.
 final class EventTapController {
     /// Marker written into `.eventSourceUserData` of the events Dodoma posts.
     /// Events carrying it are ignored here so the injector can never feed its
@@ -111,6 +114,15 @@ final class EventTapController {
     static let injectedEventMarker: Int64 = {
         let pid = Int64(ProcessInfo.processInfo.processIdentifier) & 0xFFFF_FFFF
         return (pid << 32) | 0x444F_444F
+    }()
+
+    /// Marker on the events `InputHold` posts back. Different from
+    /// `injectedEventMarker` on purpose: these are the user's own keystrokes,
+    /// so they must reach the buffer as typing — but they must never be held a
+    /// second time, which is what recognising the marker prevents.
+    static let replayedEventMarker: Int64 = {
+        let pid = Int64(ProcessInfo.processInfo.processIdentifier) & 0xFFFF_FFFF
+        return (pid << 32) | 0x5245_504C
     }()
 
     /// Two tap disables inside this window are treated as a fault.
@@ -145,6 +157,13 @@ final class EventTapController {
     private var thread: Thread?
     private var running = false
 
+    /// Nil when nothing is ever held.
+    private let hold: InputHold?
+    /// Whether the tap listens for key-ups and modifier changes and offers
+    /// them, with key-downs, to `hold`. Read when the tap is created, because
+    /// it decides the event mask; changing it restarts the tap. Main thread.
+    private(set) var holdsInput: Bool
+
     /// Signalled by the tap thread when it leaves `runTapLoop`.
     private var threadExited = DispatchSemaphore(value: 0)
 
@@ -163,16 +182,39 @@ final class EventTapController {
     ///   - onDegraded: invoked on the tap thread the first time the watchdog
     ///     trips.
     ///   - handler: invoked on `queue` for every captured event.
+    ///   - hold: where keyboard events go while a correction is written.
+    ///   - holdsInput: whether to use it; see `holdsInput`.
     init(
         queue: DispatchQueue,
         suggestion: SuggestionState,
+        hold: InputHold? = nil,
+        holdsInput: Bool = false,
         onDegraded: @escaping () -> Void = {},
         handler: @escaping (TapEvent) -> Void
     ) {
         self.queue = queue
         self.suggestion = suggestion
+        self.hold = hold
+        self.holdsInput = holdsInput
         self.onDegraded = onDegraded
         self.handler = handler
+    }
+
+    /// Switches holding on or off, restarting a running tap so that its event
+    /// mask matches. Main thread.
+    ///
+    /// The restart takes a few milliseconds, and anything typed in them reaches
+    /// the screen without passing here, so the pipeline is told the same way it
+    /// is told about a disable.
+    func setHoldsInput(_ enabled: Bool) {
+        guard enabled != holdsInput else { return }
+        let wasRunning = isRunning
+        if wasRunning { stop() }
+        holdsInput = enabled
+        if wasRunning {
+            start()
+            deliver(.tapInterrupted(reason: "restart"))
+        }
     }
 
     deinit {
@@ -189,11 +231,15 @@ final class EventTapController {
     func start() -> Bool {
         guard !isRunning else { return true }
 
-        let mask: CGEventMask =
+        var mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
             | (1 << CGEventType.otherMouseDown.rawValue)
+        let holding = holdsInput && hold != nil
+        if holding {
+            mask |= (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+        }
 
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -228,8 +274,9 @@ final class EventTapController {
         stateLock.unlock()
 
         thread.start()
+        hold?.setAvailable(holding)
 
-        Log.tap.info("event tap started")
+        Log.tap.info("event tap started (holding input: \(holding, privacy: .public))")
         return true
     }
 
@@ -237,6 +284,13 @@ final class EventTapController {
     /// thread has left its run loop, so no callback can still be in flight when
     /// the mach port is invalidated.
     func stop() {
+        // First, so that whatever is held goes back into the stream while
+        // there is still a session to post it to — and waited for, because
+        // this is also how the app quits, and a drain still queued when the
+        // process exits is typing that is never delivered.
+        hold?.setAvailable(false)
+        hold?.finishDelivering()
+
         stateLock.lock()
         guard running else {
             stateLock.unlock()
@@ -319,21 +373,107 @@ final class EventTapController {
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         switch type {
         case .tapDisabledByTimeout:
+            // Whatever was held was already taken out of the stream; while
+            // the tap is off nothing else would ever let it go.
+            hold?.interrupt()
             handleTapDisabled(cause: "timeout")
             return nil
         case .tapDisabledByUserInput:
+            hold?.interrupt()
             handleTapDisabled(cause: "userInput")
             return nil
         case .keyDown:
+            if holdBack(event, kind: .keyDown) { return nil }
             if handleKeyDown(event) { return nil }
+        case .keyUp:
+            if holdBack(event, kind: .keyUp) { return nil }
+        case .flagsChanged:
+            if holdBack(event, kind: .flagsChanged) { return nil }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if !isSelfInjected(event) {
+                // A click cannot be held: its mouse-up is not seen here, and a
+                // down delivered after its own up is a drag nobody made. So it
+                // ends the hold instead, and goes on its way at once.
+                hold?.interrupt()
                 deliver(.mouseDown(at: event.location, primaryButton: type == .leftMouseDown))
             }
         default:
             break
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    /// Offers a real keyboard event to the hold. True when it was taken out of
+    /// the stream, to be posted again later.
+    ///
+    /// Harf's own events are never offered: an injected one belongs to the
+    /// correction the hold exists for, and a re-posted one has already been
+    /// held once — holding it again would loop.
+    private func holdBack(_ event: CGEvent, kind: HeldInput.Kind) -> Bool {
+        guard holdsInput, let hold else { return false }
+        guard Self.mayHold(userData: event.getIntegerValueField(.eventSourceUserData)) else {
+            return false
+        }
+        let input = Self.heldInput(from: event, kind: kind)
+        return hold.offer(input, isChord: Self.isChord(kind: kind, flags: KeyFlags(event.flags)))
+            == .hold
+    }
+
+    /// Whether an event with this source marker is the user's to hold. Pure,
+    /// so the rule can be tested without an event.
+    static func mayHold(userData: Int64) -> Bool {
+        userData != injectedEventMarker && userData != replayedEventMarker
+    }
+
+    /// A ⌘ or ⌃ key-down ends a hold; see `InputHold`.
+    static func isChord(kind: HeldInput.Kind, flags: KeyFlags) -> Bool {
+        kind == .keyDown && !flags.isDisjoint(with: .chordModifiers)
+    }
+
+    private static func heldInput(from event: CGEvent, kind: HeldInput.Kind) -> HeldInput {
+        HeldInput(
+            kind: kind,
+            keycode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
+            flags: event.flags.rawValue,
+            isAutorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+            keyboardType: UInt32(
+                truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeyboardType)))
+    }
+
+    /// Puts held events back into the stream, in order. Runs on the hold's
+    /// own queue, never on the tap thread.
+    ///
+    /// Each event is made afresh rather than copied: a copy would carry the
+    /// text the old layout gave it, and the point of holding a keystroke past
+    /// the layout switch is that it means what the new layout says. Posted at
+    /// the HID level, where the injector posts and where the keyboard's own
+    /// events enter, so they come back through this tap — carrying
+    /// `replayedEventMarker`, which reaches the pipeline as typing and is never
+    /// held again. Paced like the injector's insertion, for the same reason.
+    static func repost(_ batch: [HeldInput]) {
+        guard let source = CGEventSource(stateID: .combinedSessionState) else {
+            Log.tap.fault(
+                "could not create the event source; \(batch.count, privacy: .public) held keystrokes were not delivered")
+            return
+        }
+        source.userData = replayedEventMarker
+        for input in batch {
+            guard
+                let event = CGEvent(
+                    keyboardEventSource: source, virtualKey: CGKeyCode(input.keycode),
+                    keyDown: input.kind != .keyUp)
+            else {
+                Log.tap.fault("could not re-create a held keystroke; it was not delivered")
+                continue
+            }
+            if input.kind == .flagsChanged { event.type = .flagsChanged }
+            event.flags = CGEventFlags(rawValue: input.flags)
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: input.isAutorepeat ? 1 : 0)
+            event.setIntegerValueField(
+                .keyboardEventKeyboardType, value: Int64(input.keyboardType))
+            event.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: FixEngine.Timing.insertInterval)
+        }
     }
 
     private func handleTapDisabled(cause: String) {

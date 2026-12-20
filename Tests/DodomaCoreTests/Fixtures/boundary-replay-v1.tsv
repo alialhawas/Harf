@@ -1,0 +1,39 @@
+# boundary-replay v1
+# Synthetic typing traces, replayed through the pipeline with fastBoundary off
+# and on (BoundaryReplayTests). Columns, tab-separated:
+#
+#   name      unique case name
+#   layout    en | ar: the layout selected when typing starts
+#   steps     space-free directives joined by " ; ":
+#               type:<text>@<ms>   type <text> under the selected layout, <ms> apart
+#                                  (_ stands for a space)
+#               pause:<ms>         no input for <ms>
+#               during:<char>      type <char> while the next correction is written
+#               focus:other        another application comes to the front
+#               policy:<p>         this app's policy: off | suggestOnly
+#               secure:on          secure event input turns on
+#   expect    the text on screen afterwards, flag on (_ for a space)
+#   fixes     auto-applied corrections in the flag-on run
+#   kind      wrong: a wrong-layout case, timed | none: nothing may be rewritten
+#             | same: compared only
+#
+# Changing a case changes what the suite proves: add a v2 file rather than
+# editing this one.
+correct-english	en	type:hello_world_@30	hello_world_	0	none
+correct-arabic	ar	type:السلام_عليكم_@30	السلام_عليكم_	0	none
+wrong-en-to-ar	en	type:hgsghl_@30	السلام_	1	wrong
+wrong-ar-to-en	ar	type:صاشف_هس_@30	what_is_	1	wrong
+pause-inside-first-word	en	type:hgsg@30 ; pause:500 ; type:hl_@30	السلام_	1	wrong
+rapid-several-words	en	type:hgsghl_ugdl_;dt_@20	السلام_عليم_كيف_	1	wrong
+words-with-pauses	en	type:hgsghl_@30 ; pause:450 ; type:ugdl_@30	السلام_عليم_	1	wrong
+short-words	en	type:ok_ld_@30	ok_ld_	0	none
+mixed-script	en	type:this_is_hgsghl_@30	this_is_السلام_	1	wrong
+code-identifier	en	type:let_x_=_foo_bar_@30	let_x_=_foo_bar_	0	none
+url	en	type:https://example.com/path_@30	https://example.com/path_	0	none
+repeated-spaces	en	type:hgsghl___@30	السلام___	1	wrong
+next-word-then-pause	en	type:hgsghl_ug@20 ; pause:500 ; type:dl_@30	السلام_عليم_	1	wrong
+keystroke-during-burst	en	during:k ; type:hgsghl_@30	السلام_ن	1	wrong
+focus-change-mid-quiet-period	en	type:hgsghl_@30 ; pause:100 ; focus:other	hgsghl_	0	none
+policy-off	en	policy:off ; type:hgsghl_@30	hgsghl_	0	none
+secure-input	en	secure:on ; type:hgsghl_@30	hgsghl_	0	none
+suggest-only	en	policy:suggestOnly ; type:hgsghl_@30	hgsghl_	0	none

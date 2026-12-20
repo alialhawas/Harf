@@ -55,6 +55,31 @@ enum CLIConfig {
         return 0
     }
 
+    /// How long the running copy's recent corrections took.
+    ///
+    /// Asked of the running copy for the same reason `--status` is: the
+    /// samples live in its memory and nowhere else, by design.
+    static func latency() -> Int32 {
+        let running = SingleInstance.isHeld()
+        let snapshot = running ? SingleInstance.requestStatus() : nil
+        print(latencyText(running: running, snapshot: snapshot))
+        return 0
+    }
+
+    static func latencyText(running: Bool, snapshot: RuntimeSnapshot?) -> String {
+        guard running else {
+            return "Harf is not running, so there are no latency samples to show."
+        }
+        guard let snapshot else {
+            return "Something is answering on \(SingleInstance.portName) but it did not answer "
+                + "this request, so its latency samples are unknown."
+        }
+        guard let latency = snapshot.latency else {
+            return "The running copy (\(snapshot.appVersion)) does not record latency."
+        }
+        return latency.rendered()
+    }
+
     /// The vocabulary counts, lifted out of `UserLexicon` so the screen can be
     /// rendered from a value instead of from a file on the developer's machine.
     struct Vocabulary: Equatable {
@@ -149,6 +174,9 @@ enum CLIConfig {
         lines.append("  buffer           \(effective.bufferCapacity) keystrokes")
         lines.append("  idle             \(Int(effective.idleTimeout))s, then the buffer is dropped")
         lines.append("  learning words   \(mark(effective.learnVocabulary))")
+        lines.append("  spelling         \(mark(effective.spellingSuggestions))")
+        lines.append("  fast correction  \(mark(effective.fastBoundary))")
+        lines.append("  one-step replace \(mark(effective.wholeSwap))")
         lines.append("  debug logging    \(mark(effective.debugLogging))")
         lines.append("")
 
@@ -346,6 +374,15 @@ enum CLIConfig {
         case "learn", "learnVocabulary":
             guard let on = boolean(raw) else { return badBool(key, raw) }
             store.setLearnVocabulary(on)
+        case "spelling", "spellingSuggestions":
+            guard let on = boolean(raw) else { return badBool(key, raw) }
+            store.setSpellingSuggestions(on)
+        case "fastBoundary":
+            guard let on = boolean(raw) else { return badBool(key, raw) }
+            store.setFastBoundary(on)
+        case "wholeSwap":
+            guard let on = boolean(raw) else { return badBool(key, raw) }
+            store.setWholeSwap(on)
         case "defaultPolicy":
             guard let policy = AppPolicy(rawValue: raw) else { return badPolicy(raw) }
             store.setDefaultPolicy(policy)
@@ -359,7 +396,7 @@ enum CLIConfig {
     /// Named so a test can hold it to the same list the switch above accepts.
     static func unknownKeyMessage(_ key: String) -> String {
         "--set: unknown key '\(key)'. Known keys: paused, sensitivity, confident, "
-            + "buffer, idle, learn, debugLogging, defaultPolicy"
+            + "buffer, idle, learn, spelling, fastBoundary, wholeSwap, debugLogging, defaultPolicy"
     }
 
     // MARK: - Verify-before-delete skip list

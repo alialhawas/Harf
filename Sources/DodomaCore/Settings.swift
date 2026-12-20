@@ -35,6 +35,22 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// and dies with the process, so this is the one switch that decides
     /// whether anything you typed outlives the session.
     public var learnVocabulary: Bool
+    /// Whether a misspelt English word is offered a correction when the layout
+    /// detector found nothing to fix. Suggest-only: it never rewrites unasked.
+    public var spellingSuggestions: Bool
+    /// Once a space has finished a word, evaluate after
+    /// `WordBoundary.quietPeriod` of quiet instead of only after the one-second
+    /// pause, and hold the keys typed while a correction is being written so
+    /// they land after it. On unless switched off, including for a settings
+    /// blob written before the key existed; off restores the one-second
+    /// scheduling exactly.
+    public var fastBoundary: Bool
+    /// Write a fix as one accessibility replacement of the span behind the
+    /// caret, verified, instead of a backspace burst — falling back to the
+    /// burst wherever the element cannot do it. On unless switched off,
+    /// including for a blob written before the key existed; off writes every
+    /// fix exactly as the burst always has. See `WholeSwap`.
+    public var wholeSwap: Bool
     /// Per-app overrides, keyed by exact (case-sensitive) bundle identifier.
     public var appPolicies: [String: AppPolicy]
     /// What an app with no entry in `appPolicies` gets.
@@ -63,6 +79,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         bufferCapacity: Int = TypedBuffer.defaultCapacity,
         idleTimeout: Double = BufferResetPolicy.idleTimeout,
         learnVocabulary: Bool = true,
+        spellingSuggestions: Bool = true,
+        fastBoundary: Bool = true,
+        wholeSwap: Bool = true,
         appPolicies: [String: AppPolicy] = PolicySeeds.table,
         defaultPolicy: AppPolicy = .normal,
         paused: Bool = false,
@@ -75,6 +94,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.bufferCapacity = bufferCapacity
         self.idleTimeout = idleTimeout
         self.learnVocabulary = learnVocabulary
+        self.spellingSuggestions = spellingSuggestions
+        self.fastBoundary = fastBoundary
+        self.wholeSwap = wholeSwap
         self.appPolicies = appPolicies
         self.defaultPolicy = defaultPolicy
         self.paused = paused
@@ -161,8 +183,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, aggressiveness, confidentScore, bufferCapacity, idleTimeout
-        case learnVocabulary, appPolicies, defaultPolicy, paused, debugLogging
-        case axVerifySkip
+        case learnVocabulary, spellingSuggestions, fastBoundary, wholeSwap, appPolicies
+        case defaultPolicy
+        case paused, debugLogging, axVerifySkip
     }
 
     /// Field-by-field, each with its own fallback: an unreadable or unknown
@@ -185,6 +208,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
             bufferCapacity: value(.bufferCapacity, TypedBuffer.defaultCapacity),
             idleTimeout: value(.idleTimeout, BufferResetPolicy.idleTimeout),
             learnVocabulary: value(.learnVocabulary, true),
+            spellingSuggestions: value(.spellingSuggestions, true),
+            fastBoundary: value(.fastBoundary, true),
+            wholeSwap: value(.wholeSwap, true),
             appPolicies: rawPolicies.compactMapValues(AppPolicy.init(rawValue:)),
             defaultPolicy: AppPolicy(rawValue: value(.defaultPolicy, "")) ?? .normal,
             paused: value(.paused, false),

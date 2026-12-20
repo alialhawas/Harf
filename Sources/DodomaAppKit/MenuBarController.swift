@@ -7,6 +7,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private static let flashDuration: TimeInterval = 1.5
     /// Title shown while a fix is being applied.
     private static let autoApplyFlash = "⇄ ع/E"
+    /// The same, for a spelling correction, which leaves the layout alone and
+    /// so must not claim to have switched it.
+    private static let spellingFlash = "✓ Aa"
     /// Title shown when the user asked for something — accepting a suggestion,
     /// an undo — and the text in front of the caret turned out not to be what
     /// it was computed from. Applying it anyway would delete the wrong
@@ -157,13 +160,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     /// Main thread only.
     func showAutoApply(_ applied: AppliedFix) {
-        flash(Self.autoApplyFlash)
+        flash(Self.appliedFlash(for: applied.fix))
         lastFixItem.title = Self.lastFixText(
             replaced: applied.fix.replacedText,
             inserted: applied.fix.insertText,
             app: applied.bundleID ?? "unknown",
             at: applied.appliedAt)
         lastFixItem.isHidden = false
+    }
+
+    static func appliedFlash(for fix: Fix) -> String {
+        fix.kind == .spelling ? spellingFlash : autoApplyFlash
     }
 
     /// Main thread only.

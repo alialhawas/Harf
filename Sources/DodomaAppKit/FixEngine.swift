@@ -24,6 +24,17 @@ enum FixError: Error, Equatable, CustomStringConvertible {
     /// The span the fix names is not one a backspace burst may be counted
     /// against. See `DeleteRefusal`.
     case unsafeDelete(DeleteRefusal)
+    /// The whole swap found the focused element is now a password field.
+    /// Found before anything was written, and not a reason to fall back to
+    /// the burst, which would type into it.
+    case secureField
+    /// The whole swap selected the span, or may have, and the caret could not
+    /// be confirmed back where it was. Nothing was written, but the caret is
+    /// no longer known.
+    case wholeSwapCaretLost
+    /// The whole swap wrote the replacement and could not confirm it. It may
+    /// or may not have landed.
+    case wholeSwapUnverified
 
     var description: String {
         switch self {
@@ -33,6 +44,9 @@ enum FixError: Error, Equatable, CustomStringConvertible {
         case .eventCreationFailed: return "eventCreationFailed"
         case .inputSinceVerification: return "inputSinceVerification"
         case .unsafeDelete(let refusal): return "unsafeDelete(\(refusal.rawValue))"
+        case .secureField: return "secureField"
+        case .wholeSwapCaretLost: return "wholeSwapCaretLost"
+        case .wholeSwapUnverified: return "wholeSwapUnverified"
         }
     }
 
@@ -41,8 +55,16 @@ enum FixError: Error, Equatable, CustomStringConvertible {
     var isTransient: Bool {
         switch self {
         case .modifierHeld, .inputSinceVerification: return true
-        case .frontmostChanged, .layoutNotFound, .eventCreationFailed, .unsafeDelete: return false
+        case .frontmostChanged, .layoutNotFound, .eventCreationFailed, .unsafeDelete,
+             .secureField, .wholeSwapCaretLost, .wholeSwapUnverified:
+            return false
         }
+    }
+
+    /// The failures after which the screen is not known, so nothing counted
+    /// from the caret — the buffer, the undo slot — may be trusted.
+    var leavesScreenUnknown: Bool {
+        self == .wholeSwapCaretLost || self == .wholeSwapUnverified
     }
 }
 
@@ -53,9 +75,15 @@ enum FixError: Error, Equatable, CustomStringConvertible {
 struct FixProgress: Equatable {
     var deletedClusters = 0
     var insertedUTF16Units = 0
+    /// The whole swap moved the selection or wrote through the accessibility
+    /// API. Set whenever it got that far, whether or not it then succeeded.
+    var touchedByAccessibility = false
 
-    /// No event was posted, so the screen is exactly as the user left it.
-    var touchedNothing: Bool { deletedClusters == 0 && insertedUTF16Units == 0 }
+    /// Nothing was posted or written, so the screen is exactly as the user
+    /// left it.
+    var touchedNothing: Bool {
+        deletedClusters == 0 && insertedUTF16Units == 0 && !touchedByAccessibility
+    }
 }
 
 /// A failed apply, together with how much of it had already happened.
@@ -87,15 +115,47 @@ enum CopyResult: Equatable {
     case couldNotTry(FixError)
 }
 
+/// What the caller is told, and asked, at the points of a sequence only the
+/// injector can see. Called on the injector's queue.
+///
+/// Phrased in terms of the edit rather than of how it is written, so that a
+/// strategy other than the keystroke burst reports through the same three
+/// points: whatever happens between `willStart` and `didSwitchLayout` is what
+/// the caller's keystroke hold wraps.
+struct EditHooks {
+    /// After the modifier pre-flight and immediately before the last
+    /// staleness check, so nothing destructive has been posted yet, with the
+    /// strategy about to write the edit. False abandons the sequence as
+    /// stale: the caller knows of user input that has not reached the screen
+    /// yet.
+    var willStart: (LatencyEditStrategy) -> Bool = { _ in true }
+    /// The last event of the text was posted.
+    var didEdit: () -> Void = {}
+    /// The layout switch returned. Not called for a fix that keeps the layout.
+    var didSwitchLayout: () -> Void = {}
+    /// The whole swap passed its checks, and then wrote the replacement.
+    var swapStep: (WholeSwap.Step) -> Void = { _ in }
+    /// The whole swap stepped aside without writing anything; the burst is
+    /// about to write the edit instead.
+    var didFallBack: (WholeSwap.Fallback) -> Void = { _ in }
+
+    static let none = EditHooks()
+}
+
 /// The things the typing pipeline asks of the injector.
 ///
 /// A protocol because the alternative, in a test, is posting real backspaces
 /// into whatever window happens to be frontmost on the machine running them.
 protocol FixApplying: AnyObject {
+    /// - Parameter wholeSwap: try the whole swap first. The caller decides
+    ///   whether the setting, the path and the app's policy allow it; the
+    ///   engine decides whether the element can do it.
     func apply(
         _ fix: Fix,
         in bundleID: String?,
+        wholeSwap: Bool,
         isStale: @escaping () -> Bool,
+        hooks: EditHooks,
         completion: @escaping (Result<FixProgress, FixFailure>) -> Void)
 
     /// Asks the frontmost application for its selection, by ⌘C, and puts the
@@ -109,6 +169,7 @@ protocol FixApplying: AnyObject {
         targetLayoutID: String,
         in bundleID: String?,
         isStale: @escaping () -> Bool,
+        hooks: EditHooks,
         completion: @escaping (Result<FixProgress, FixFailure>) -> Void)
 }
 
@@ -189,6 +250,10 @@ final class FixEngine: FixApplying {
         /// begins. The 450 ms budget the typed-buffer fix runs on refuses an
         /// ordinary, unhurried key press.
         static let flipModifierRetryLimit = 8
+        /// How long the whole swap's checks may take before it falls back
+        /// rather than write. The same budget the gate's own inspection has:
+        /// checks that took longer describe a screen that long ago.
+        static let wholeSwapCheckDeadline: TimeInterval = FocusOracle.deadline
     }
 
     /// The longest selection a flip will act on, in UTF-16 units.
@@ -243,28 +308,37 @@ final class FixEngine: FixApplying {
         var currentBundleID: () -> String?
         /// Selects a keyboard layout, returning nil on success.
         var selectLayout: (String) -> FixError?
+        /// The focused text element, provided it is the one the caret was
+        /// last verified in. Only asked when the whole swap is tried.
+        var focusedSurface: () -> FocusedSurface = { .unavailable }
 
-        static func real(_ frontmost: FrontmostAppTracker) -> Machine {
+        static func real(_ frontmost: FrontmostAppTracker, focus: FocusOracle?) -> Machine {
             Machine(
                 post: { $0.post(tap: .cghidEventTap) },
                 modifierFlags: { CGEventSource.flagsState(.combinedSessionState) },
                 cachedBundleID: { frontmost.bundleID },
                 currentBundleID: { frontmost.currentBundleID() },
-                selectLayout: { FixEngine.selectInputSource($0) })
+                selectLayout: { FixEngine.selectInputSource($0) },
+                focusedSurface: { focus?.verifiedSurface() ?? .unavailable })
         }
     }
 
     private let queue = DispatchQueue(label: "com.ali.dodoma.fixengine", qos: .userInitiated)
     private let machine: Machine
+    /// What the whole swap has learned about each app this session.
+    let swapMemory = WholeSwapMemory()
 
     /// - Parameters:
     ///   - frontmost: the app's single tracker. Deliberately without a default:
     ///     a second tracker would mean a second activation observer and two
     ///     caches that can disagree about when the switch happened.
+    ///   - focus: the oracle whose caret verification the whole swap checks
+    ///     the focused element against. Nil means the whole swap never finds
+    ///     an element and always falls back.
     ///   - machine: the seam above. Nil — the only value production passes —
     ///     means the real window server and the real tracker.
-    init(frontmost: FrontmostAppTracker, machine: Machine? = nil) {
-        self.machine = machine ?? .real(frontmost)
+    init(frontmost: FrontmostAppTracker, focus: FocusOracle? = nil, machine: Machine? = nil) {
+        self.machine = machine ?? .real(frontmost, focus: focus)
     }
 
     /// Applies `fix` and reports the outcome on the engine's own queue.
@@ -281,11 +355,15 @@ final class FixEngine: FixApplying {
     func apply(
         _ fix: Fix,
         in bundleID: String?,
+        wholeSwap: Bool = false,
         isStale: @escaping () -> Bool,
+        hooks: EditHooks = .none,
         completion: @escaping (Result<FixProgress, FixFailure>) -> Void
     ) {
         queue.async {
-            completion(self.perform(fix, in: bundleID, isStale: isStale))
+            completion(
+                self.perform(
+                    fix, in: bundleID, wholeSwap: wholeSwap, isStale: isStale, hooks: hooks))
         }
     }
 
@@ -315,19 +393,21 @@ final class FixEngine: FixApplying {
         targetLayoutID: String,
         in bundleID: String?,
         isStale: @escaping () -> Bool,
+        hooks: EditHooks = .none,
         completion: @escaping (Result<FixProgress, FixFailure>) -> Void
     ) {
         queue.async {
             completion(
                 self.performReplace(
-                    text, targetLayoutID: targetLayoutID, in: bundleID, isStale: isStale))
+                    text, targetLayoutID: targetLayoutID, in: bundleID, isStale: isStale,
+                    hooks: hooks))
         }
     }
 
     // MARK: - The sequence
 
     private func perform(
-        _ fix: Fix, in bundleID: String?, isStale: () -> Bool
+        _ fix: Fix, in bundleID: String?, wholeSwap: Bool, isStale: () -> Bool, hooks: EditHooks
     ) -> Result<FixProgress, FixFailure> {
         var progress = FixProgress()
 
@@ -348,6 +428,11 @@ final class FixEngine: FixApplying {
         if let error = waitForModifiers() {
             return .failure(FixFailure(error: error, progress: progress))
         }
+        let trySwap = wholeSwap && swapMemory.mayTry(bundleID)
+        guard hooks.willStart(trySwap ? .wholeSwap : .keystrokeBurst) else {
+            Log.fix.info("fix abandoned: held keystrokes were still being delivered")
+            return .failure(FixFailure(error: .inputSinceVerification, progress: progress))
+        }
         // The caret was verified *before* the pre-flight above, which waits up
         // to 450 ms for a modifier to come up. Everything the user typed in
         // that window reached the screen but not the verification — the buffer
@@ -366,6 +451,24 @@ final class FixEngine: FixApplying {
             Log.fix.info("fix abandoned before it started: the frontmost app changed")
             return .failure(FixFailure(error: .frontmostChanged, progress: progress))
         }
+
+        if trySwap {
+            if let finished = performWholeSwap(fix, in: bundleID, isStale: isStale, hooks: hooks) {
+                return finished
+            }
+            // Nothing was written, but the checks were round trips into the
+            // app, and the burst is about to be counted against the same
+            // verification.
+            if isStale() {
+                Log.fix.info("fix abandoned: input arrived while the whole swap was checking")
+                return .failure(FixFailure(error: .inputSinceVerification, progress: progress))
+            }
+            guard machine.currentBundleID() == bundleID else {
+                Log.fix.info("fix abandoned before it started: the frontmost app changed")
+                return .failure(FixFailure(error: .frontmostChanged, progress: progress))
+            }
+        }
+
         guard let source = makeSource() else {
             Log.fix.fault("could not create the injection event source; nothing was typed")
             return .failure(FixFailure(error: .eventCreationFailed, progress: progress))
@@ -416,17 +519,97 @@ final class FixEngine: FixApplying {
             }
             progress.insertedUTF16Units += chunk.utf16.count
         }
+        hooks.didEdit()
+        return switchLayout(after: fix, progress: progress, hooks: hooks)
+    }
+
+    /// The last step of a fix, the same whichever strategy wrote the text.
+    private func switchLayout(after fix: Fix, progress: FixProgress, hooks: EditHooks)
+        -> Result<FixProgress, FixFailure>
+    {
+        // A spelling fix was typed under the right layout, and selecting it
+        // again is not free: the system announces every selection back to the
+        // app as an input-source change.
+        guard fix.kind == .layout else {
+            Log.fix.info(
+                "fix applied: deleted \(progress.deletedClusters, privacy: .public), inserted \(progress.insertedUTF16Units, privacy: .public) UTF-16 units, layout unchanged"
+            )
+            return .success(progress)
+        }
 
         // Only now: the text was injected as unicode, so it does not depend on
         // the active layout, but the *next* thing the user types does.
         if let error = machine.selectLayout(fix.targetLayoutID) {
             return .failure(fault(error, progress: progress, of: fix))
         }
+        hooks.didSwitchLayout()
 
         Log.fix.info(
             "fix applied: deleted \(progress.deletedClusters, privacy: .public), inserted \(progress.insertedUTF16Units, privacy: .public) UTF-16 units, layout \(fix.targetLayoutID, privacy: .public)"
         )
         return .success(progress)
+    }
+
+    /// The whole swap, steps (a) to (d) of `WholeSwap.run` and then the
+    /// layout switch. Nil means it stepped aside with nothing written, and the
+    /// burst should run; anything else is the fix's outcome, and nothing more
+    /// may be attempted.
+    private func performWholeSwap(
+        _ fix: Fix, in bundleID: String?, isStale: () -> Bool, hooks: EditHooks
+    ) -> Result<FixProgress, FixFailure>? {
+        let started = Date()
+        let outcome: WholeSwap.Outcome
+        switch machine.focusedSurface() {
+        case .unavailable:
+            outcome = .fellBack(.noElement)
+        case .focusChanged:
+            // The burst is what would have run with the setting off, against
+            // the same frontmost-app and staleness checks, so it is no less
+            // safe than it always was.
+            outcome = .fellBack(.focusChanged)
+        case .surface(let surface):
+            outcome = WholeSwap.run(
+                replacing: fix.replacedText, with: fix.insertText, on: surface,
+                isStale: isStale,
+                deadlineExpired: { Date().timeIntervalSince(started) > Timing.wholeSwapCheckDeadline },
+                step: hooks.swapStep)
+        }
+        swapMemory.note(outcome, for: bundleID)
+
+        var progress = FixProgress()
+        switch outcome {
+        case .applied(let collapsed):
+            progress.deletedClusters = fix.deleteCount
+            progress.insertedUTF16Units = fix.insertText.utf16.count
+            progress.touchedByAccessibility = true
+            hooks.didEdit()
+            Log.fix.info(
+                "whole swap wrote \(progress.insertedUTF16Units, privacy: .public) UTF-16 units over \(fix.replacedText.utf16.count, privacy: .public)\(collapsed ? ", selection collapsed" : "", privacy: .public)"
+            )
+            return switchLayout(after: fix, progress: progress, hooks: hooks)
+        case .fellBack(let reason):
+            Log.fix.info("whole swap stepped aside (\(reason.rawValue, privacy: .public)); using the burst")
+            hooks.didFallBack(reason)
+            return nil
+        case .abandonedStale:
+            Log.fix.info("fix abandoned: input arrived while the whole swap was checking")
+            return .failure(FixFailure(error: .inputSinceVerification, progress: progress))
+        case .refusedSecure:
+            Log.fix.info("fix abandoned: the focused element is now a password field")
+            return .failure(FixFailure(error: .secureField, progress: progress))
+        case .caretNotRestored:
+            progress.touchedByAccessibility = true
+            Log.fix.fault(
+                "whole swap could not confirm the caret back over \(fix.replacedText.utf16.count, privacy: .public) UTF-16 units; nothing written, nothing retried"
+            )
+            return .failure(FixFailure(error: .wholeSwapCaretLost, progress: progress))
+        case .unverified:
+            progress.touchedByAccessibility = true
+            Log.fix.fault(
+                "whole swap wrote \(fix.insertText.utf16.count, privacy: .public) UTF-16 units over \(fix.replacedText.utf16.count, privacy: .public) and could not verify them; no retry, no fallback"
+            )
+            return .failure(FixFailure(error: .wholeSwapUnverified, progress: progress))
+        }
     }
 
     /// Types over whatever the application has selected.
@@ -438,12 +621,17 @@ final class FixEngine: FixApplying {
     /// would collapse the selection with the first press and then eat the
     /// characters in front of it with the rest.
     private func performReplace(
-        _ text: String, targetLayoutID: String, in bundleID: String?, isStale: () -> Bool
+        _ text: String, targetLayoutID: String, in bundleID: String?, isStale: () -> Bool,
+        hooks: EditHooks
     ) -> Result<FixProgress, FixFailure> {
         var progress = FixProgress()
 
         if let error = waitForModifiers(limit: Timing.flipModifierRetryLimit) {
             return .failure(FixFailure(error: error, progress: progress))
+        }
+        guard hooks.willStart(.keystrokeBurst) else {
+            Log.fix.info("flip abandoned: held keystrokes were still being delivered")
+            return .failure(FixFailure(error: .inputSinceVerification, progress: progress))
         }
         // The selection was read before the pre-flight above, which waits over a
         // second for the hotkey chord to come up. A keystroke in that window
@@ -477,6 +665,7 @@ final class FixEngine: FixApplying {
             }
             progress.insertedUTF16Units += chunk.utf16.count
         }
+        hooks.didEdit()
 
         // Only now: the text was injected as unicode, so it does not depend on
         // the active layout, but the *next* thing the user types does.
@@ -484,6 +673,7 @@ final class FixEngine: FixApplying {
             return .failure(
                 fault(error, progress: progress, deleting: 0, inserting: inserting))
         }
+        hooks.didSwitchLayout()
 
         Log.fix.info(
             "selection flipped: inserted \(progress.insertedUTF16Units, privacy: .public) UTF-16 units, layout \(targetLayoutID, privacy: .public)"

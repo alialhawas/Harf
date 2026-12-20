@@ -46,6 +46,10 @@ struct RuntimeSnapshot: Codable, Equatable {
     var loginItem: LoginItemStatus
     /// The settings the app is enforcing right now.
     var settings: AppSettings
+    /// Recent correction timings, filled in when the reply is encoded rather
+    /// than on the two-second poll. Optional, so a reply from a build without
+    /// it still decodes.
+    var latency: LatencySummary?
 
     init(
         wire: Int = RuntimeSnapshot.wireVersion,
@@ -57,7 +61,8 @@ struct RuntimeSnapshot: Codable, Equatable {
         secureInput: Bool,
         degraded: Bool,
         loginItem: LoginItemStatus,
-        settings: AppSettings
+        settings: AppSettings,
+        latency: LatencySummary? = nil
     ) {
         self.wire = wire
         self.appVersion = appVersion
@@ -69,6 +74,7 @@ struct RuntimeSnapshot: Codable, Equatable {
         self.degraded = degraded
         self.loginItem = loginItem
         self.settings = settings
+        self.latency = latency
     }
 }
 
@@ -94,6 +100,7 @@ enum RuntimeStatus {
     private static var current: RuntimeSnapshot?
     private static var reloadHandler: (() -> Void)?
     private static var vocabularyHandler: (() -> Void)?
+    private static var latencyProvider: (() -> LatencySummary)?
 
     /// Called from `AppDelegate.refreshPermissions`, which already computes
     /// every field on its two-second poll.
@@ -119,9 +126,11 @@ enum RuntimeStatus {
     /// the two-second permission poll behind whatever a `--status` is doing.
     static func encoded() -> Data {
         lock.lock()
-        let snapshot = current
+        var snapshot = current
+        let latency = latencyProvider
         lock.unlock()
 
+        snapshot?.latency = latency?()
         guard let snapshot else { return Data() }
         do {
             return try JSONEncoder().encode(snapshot)
@@ -162,6 +171,15 @@ enum RuntimeStatus {
         handler?()
     }
 
+    /// Where the encoded reply gets its latency summary. Installed by
+    /// `AppDelegate`, for the same reason as the two handlers: the port
+    /// callback can reach a static and nothing else.
+    static func setLatencyProvider(_ provider: (() -> LatencySummary)?) {
+        lock.lock()
+        latencyProvider = provider
+        lock.unlock()
+    }
+
     static func setVocabularyHandler(_ handler: (() -> Void)?) {
         lock.lock()
         vocabularyHandler = handler
@@ -187,6 +205,7 @@ enum RuntimeStatus {
         current = nil
         reloadHandler = nil
         vocabularyHandler = nil
+        latencyProvider = nil
         lock.unlock()
     }
 }

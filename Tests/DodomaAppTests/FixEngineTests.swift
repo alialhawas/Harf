@@ -121,6 +121,35 @@ final class FixEngineTests: XCTestCase {
         XCTAssertEqual(machine.backspaces, 2)
     }
 
+    // MARK: - Spelling fixes keep the layout
+
+    private func spellingFix(_ typed: String, _ corrected: String) -> Fix {
+        Fix(
+            deleteCount: typed.count, insertText: corrected, targetLayoutID: Fixtures.english,
+            sourceLayoutID: Fixtures.english, replacedText: typed, capsMode: .asTyped,
+            kind: .spelling)
+    }
+
+    /// The word was typed under the layout the user means. Selecting it again
+    /// would be announced back to the app as an input-source change, so the
+    /// sequence must end without one.
+    func testASpellingFixDeletesAndInsertsButNeverSelectsALayout() {
+        let outcome = apply(spellingFix("wierd ", "weird "))
+
+        XCTAssertNil(failure(of: outcome))
+        XCTAssertEqual(machine.backspaces, 6)
+        XCTAssertTrue(machine.selectedLayouts.isEmpty)
+    }
+
+    /// Its undo is a spelling fix too, and keeps the layout just the same.
+    func testUndoingASpellingFixNeverSelectsALayoutEither() {
+        let outcome = apply(spellingFix("wierd ", "weird ").inverted)
+
+        XCTAssertNil(failure(of: outcome))
+        XCTAssertEqual(machine.backspaces, 6)
+        XCTAssertTrue(machine.selectedLayouts.isEmpty)
+    }
+
     // MARK: - Stopping part-way
 
     /// C8: the cached identifier says the same application throughout, and the

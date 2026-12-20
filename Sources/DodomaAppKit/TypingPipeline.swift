@@ -103,12 +103,14 @@ final class TypingPipeline {
     let lexicon: UserLexicon
 
     private let fixEngine: FixApplying
+    /// Asked on the main thread only; see `askSpelling`.
+    private let spelling: SpellingSource
     private let settings: SettingsStore
     private let frontmost: FrontmostAppTracker
     private let secureInput: SecureInputReading
     /// Shared with the suggestion controller: the caret lookup and the security
     /// check must queue behind one another rather than race on two queues.
-    let focusOracle = FocusOracle()
+    let focusOracle: FocusOracle
     /// The oracle as the gate uses it. Normally `focusOracle`; a test hands in
     /// something that answers without an accessibility grant.
     private let focus: FocusInspecting
@@ -118,8 +120,39 @@ final class TypingPipeline {
     /// input. Written by the card controllers on the main thread, read here.
     private let cardFrames: CardFrames
 
+    /// How long recent corrections took, per path and trigger. Always on, and
+    /// memory only; `harf --latency` reads it through `RuntimeStatus`.
+    let latency = LatencyTracker()
+
+    /// Holds the user's keystrokes for the length of an apply, when
+    /// `fastBoundary` is on. Nil, or not available, means nothing is held —
+    /// and then the fast trigger does not run either: a third of a second
+    /// into a pause the user is likely to resume typing while the correction
+    /// is written.
+    private let hold: InputHold?
+
     /// Queue-confined state.
     private var pendingEvaluation: DispatchWorkItem?
+    /// The fast trigger waiting out `WordBoundary.quietPeriod`. Separate from
+    /// `pendingEvaluation`, which stays armed underneath it as the fallback.
+    private var pendingFast: DispatchWorkItem?
+    /// The buffer holds a token a whitespace key finished that no evaluation
+    /// has acted on yet: the condition for arming the fast trigger.
+    private var fastTokenPending = false
+    /// The verdict computed as the user typed, and exactly what it was
+    /// computed for.
+    private var speculation: SpeculativeVerdict?
+    /// The correction attempt the gate or the apply in flight belongs to. One
+    /// at a time, for the same reason there is one gate and one apply.
+    private var attempt: UInt64?
+    /// How the apply in flight ended, recorded once the pipeline buffers again.
+    private var applyOutcome: LatencyOutcome?
+    /// The hold the apply in flight engaged, if it engaged one.
+    private var applyHold: HoldTicketBox?
+    /// Monotonic times of the last key the buffer took and of the last
+    /// boundary, for the attempt that eventually starts from them.
+    private var lastKeyMark: UInt64?
+    private var boundaryMark: UInt64?
     /// Whether this burst of typing has already had its second look.
     ///
     /// Set when the settled pass is armed rather than when it runs, so that a
@@ -201,6 +234,8 @@ final class TypingPipeline {
     ///   - fixEngine: the injector. Defaults to the real one; a test passes
     ///     something that does not post events into the tester's own windows.
     ///   - focus: the accessibility gate's oracle. Defaults to `focusOracle`.
+    ///   - spelling: where spelling corrections come from. Defaults to the
+    ///     system spell checker; a test passes one that answers from a table.
     init(
         settings: SettingsStore = .shared,
         frontmost: FrontmostAppTracker,
@@ -209,8 +244,12 @@ final class TypingPipeline {
         cardFrames: CardFrames,
         lexicon: UserLexicon? = nil,
         fixEngine: FixApplying? = nil,
-        focus: FocusInspecting? = nil
+        focus: FocusInspecting? = nil,
+        spelling: SpellingSource? = nil,
+        hold: InputHold? = nil
     ) {
+        self.hold = hold
+        self.spelling = spelling ?? SystemSpelling()
         self.lexicon = lexicon ?? UserLexicon(url: UserLexicon.defaultURL())
         self.settings = settings
         self.frontmost = frontmost
@@ -220,7 +259,12 @@ final class TypingPipeline {
         self.paused = settings.paused
         self.secureInputActive = secureInput.isEnabled
         frontmostPolicy = settings.policy(for: frontmost.bundleID)
-        self.fixEngine = fixEngine ?? FixEngine(frontmost: frontmost)
+        let focusOracle = FocusOracle()
+        self.focusOracle = focusOracle
+        // The real oracle even when a test hands the gate a different one:
+        // the whole swap only ever writes into the element this oracle
+        // verified, so an injector paired with a stand-in gate finds none.
+        self.fixEngine = fixEngine ?? FixEngine(frontmost: frontmost, focus: focusOracle)
         self.focus = focus ?? focusOracle
         session = TypingSession(frontmostBundleID: frontmost.bundleID)
     }
@@ -338,6 +382,8 @@ final class TypingPipeline {
             self?.isGating = false
             self?.cancelTrigger()
             self?.dismissSuggestion("the pipeline is shutting down", remember: false)
+            self?.releaseHold()
+            self?.finishAttempt(.abandoned)
         }
     }
 
@@ -372,6 +418,7 @@ final class TypingPipeline {
             self.session.setBufferCapacity(updated.bufferCapacity)
             self.session.idleTimeout = updated.idleTimeout
             if !updated.learnVocabulary { self.lexicon.clear() }
+            if !updated.fastBoundary { self.forgetFastState() }
 
             let policy = updated.policy(for: self.session.currentFrontmostBundleID)
             if policy == .off, self.frontmostPolicy != .off {
@@ -383,6 +430,11 @@ final class TypingPipeline {
 
     /// The system-wide secure event input flag. Callable from the main thread.
     func setSecureInput(_ active: Bool) {
+        // Not on the queue: from here on the tap no longer sees the keyboard,
+        // so what is typed now reaches the application directly, and every
+        // moment longer the earlier keys stay held is a moment they spend
+        // queued behind it.
+        if active { hold?.interrupt() }
         queue.async { [weak self] in
             guard let self, self.secureInputActive != active else { return }
             self.secureInputActive = active
@@ -496,6 +548,11 @@ final class TypingPipeline {
         // too, so that typing during a pause still counts as having happened.
         inputs.bump()
         if Self.isTypingSignal(input) { userInputs.bump() }
+        // A click, an app switch or a layout change ends the quiet period
+        // the fast trigger was waiting out. A key is `updateFastTrigger`'s
+        // to judge: a typing key re-arms it, and one the buffer ignores
+        // leaves it running, exactly as it leaves the idle trigger.
+        if case .key = input {} else { cancelFast() }
 
         // Every kind of input invalidates an open suggestion — a keystroke and
         // a click because the text moved, an application switch and a layout
@@ -540,7 +597,11 @@ final class TypingPipeline {
         // trigger, so none of it can produce a refusal to report.
         skipLedger.clear()
 
+        let previousKeyText = session.lastKeyText
         let outcome = session.handle(input)
+        if outcome.action == .append || outcome.action == .backspace {
+            lastKeyMark = LatencyClock.now()
+        }
 
         if case .appActivated = input {
             frontmostPolicy = settings.policy(for: session.currentFrontmostBundleID)
@@ -550,6 +611,7 @@ final class TypingPipeline {
             Log.pipeline.debug("buffer reset reason=\(reason.rawValue, privacy: .public)")
         }
         updateTrigger(after: outcome)
+        updateFastTrigger(after: outcome, input: input, previousKeyText: previousKeyText)
         onChange?(outcome.snapshot)
     }
 
@@ -606,6 +668,7 @@ final class TypingPipeline {
     private func cancelTrigger() {
         pendingEvaluation?.cancel()
         pendingEvaluation = nil
+        cancelFast()
     }
 
     private func triggerFired() {
@@ -715,6 +778,285 @@ final class TypingPipeline {
         evaluate(trailingTokenSettled: true)
     }
 
+    // MARK: - Fast trigger
+
+    /// Keeps the fast trigger's condition and timer in step with the buffer.
+    /// Queue-confined.
+    ///
+    /// With `fastBoundary` on, the trigger fires `WordBoundary.quietPeriod`
+    /// after the last typing key, provided a whitespace key has finished a
+    /// token no evaluation has acted on — so after "word␣" and equally after
+    /// "word␣ne" and a pause. A pause inside the first word arms nothing and
+    /// stays with the idle trigger and the second look, as before. The idle
+    /// trigger the same key armed is never cancelled by this; it is the
+    /// fallback for everything the fast pass leaves alone.
+    private func updateFastTrigger(
+        after outcome: SessionOutcome, input: SessionInput, previousKeyText: String?
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if outcome.performedReset != nil || session.isBufferEmpty {
+            forgetFastState()
+        }
+        if case .reset = outcome.action { forgetFastState() }
+        guard settings.fastBoundary else { return }
+        if case .key(let key) = input,
+           WordBoundary.completesToken(
+               key, action: outcome.action, previousText: previousKeyText,
+               performedReset: outcome.performedReset)
+        {
+            fastTokenPending = true
+            boundaryMark = LatencyClock.now()
+        }
+        guard outcome.action == .append || outcome.action == .backspace else { return }
+        guard armFastTrigger() else {
+            speculation = nil
+            return
+        }
+        speculate()
+    }
+
+    /// - Returns: whether the trigger is armed.
+    @discardableResult
+    private func armFastTrigger() -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        cancelFast()
+        guard settings.fastBoundary, fastTokenPending, !session.isBufferEmpty else { return false }
+        // Silent, unlike arming the idle trigger: whatever refuses this
+        // refuses that too, and that one already said so.
+        guard
+            Self.evaluationRefusal(
+                captureActive: captureActive, isApplying: isApplying, isGating: isGating,
+                isSuppressed: isSuppressed) == nil
+        else { return false }
+        guard hold?.isAvailable == true else { return false }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.fastTriggerFired()
+        }
+        pendingFast = work
+        queue.asyncAfter(deadline: .now() + WordBoundary.quietPeriod, execute: work)
+        return true
+    }
+
+    private func cancelFast() {
+        pendingFast?.cancel()
+        pendingFast = nil
+    }
+
+    private func forgetFastState() {
+        fastTokenPending = false
+        speculation = nil
+        cancelFast()
+    }
+
+    /// Every typing key cancels and re-arms the work item and the queue is
+    /// serial, so reaching here means a full quiet period since the last one.
+    private func fastTriggerFired() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        pendingFast = nil
+        guard settings.fastBoundary, fastTokenPending, hold?.isAvailable == true,
+              !session.isBufferEmpty
+        else { return }
+        guard
+            Self.evaluationRefusal(
+                captureActive: captureActive, isApplying: isApplying, isGating: isGating,
+                isSuppressed: isSuppressed) == nil
+        else { return }
+        evaluateFast()
+    }
+
+    /// Everything the detector's answer depends on, so that an answer is only
+    /// ever used for the buffer and the circumstances it was computed for.
+    struct VerdictKey: Equatable {
+        let serial: UInt64
+        let keys: [CapturedKey]
+        let bundleID: String?
+        let policy: AppPolicy
+        let english: KeyboardLayout
+        let arabic: KeyboardLayout
+        let aggressiveness: Aggressiveness
+        let confidentScore: Double?
+        let recentlyUndone: Set<String>
+        let lexiconRevision: UInt64
+    }
+
+    struct SpeculativeVerdict {
+        let key: VerdictKey
+        let detection: Detector.Detection?
+        let duration: TimeInterval
+    }
+
+    private func verdictKey(
+        policy: AppPolicy, pair: (english: KeyboardLayout, arabic: KeyboardLayout),
+        bundleID: String?, at now: TimeInterval
+    ) -> VerdictKey {
+        VerdictKey(
+            serial: inputs.current, keys: session.bufferKeys, bundleID: bundleID, policy: policy,
+            english: pair.english, arabic: pair.arabic, aggressiveness: settings.aggressiveness,
+            confidentScore: settings.confidentScore,
+            recentlyUndone: undoSuppression.texts(bundleID: bundleID, at: now),
+            lexiconRevision: lexicon.revision)
+    }
+
+    private func runDetector(
+        _ key: VerdictKey, policy: AppPolicy,
+        pair: (english: KeyboardLayout, arabic: KeyboardLayout)
+    ) -> Detector.Detection? {
+        let detector = Detector(englishLayout: pair.english, arabicLayout: pair.arabic)
+        detector.englishModel.lexicon = lexicon
+        detector.arabicModel.lexicon = lexicon
+        return session.evaluate(
+            detector: detector, policy: policy, aggressiveness: key.aggressiveness,
+            confidentScore: key.confidentScore, recentlyUndone: key.recentlyUndone,
+            trailingTokenSettled: false)
+    }
+
+    /// Judges the buffer as it stands, after a typing key, so that when the
+    /// quiet period runs out only the timer stood between the pause and the
+    /// edit. Queue-confined.
+    ///
+    /// Without side effects of any kind: nothing published, logged, learned,
+    /// offered or remembered beyond the verdict itself, which is only ever
+    /// used if every input to it still matches when the trigger fires. Only
+    /// run while the fast trigger is armed, since nothing else reads it.
+    private func speculate() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        speculation = nil
+        let bundleID = session.currentFrontmostBundleID
+        // The cached flag only. The system is asked when the trigger fires,
+        // as every evaluation does, and a verdict is never acted on without it.
+        guard
+            case .proceed(let policy) = SafetyGate.preflight(
+                paused: paused, secureInputEnabled: secureInputActive,
+                policy: settings.policy(for: bundleID)),
+            let pair = currentLayoutPair()
+        else { return }
+        let key = verdictKey(policy: policy, pair: pair, bundleID: bundleID, at: Self.now())
+        let started = LatencyClock.now()
+        let detection = runDetector(key, policy: policy, pair: pair)
+        let elapsed = LatencyClock.now() - started
+        latency.recordSpeculation(millis: Double(elapsed) / 1_000_000)
+        speculation = SpeculativeVerdict(
+            key: key, detection: detection, duration: Double(elapsed) / 1_000_000_000)
+    }
+
+    /// The fast pass itself. Queue-confined.
+    ///
+    /// The same detector, inputs and policy as `evaluate()` on the same
+    /// buffer, so it reaches the same decision; it differs in what it does
+    /// with it. It acts on `.autoApply` alone, through the same gate and
+    /// apply, and is otherwise invisible: nothing is published, logged as
+    /// skipped, offered, asked of the spell checker or counted towards the
+    /// vocabulary, and `trailingTokenSettled` is never set. Everything else is
+    /// left for the idle evaluation to meet and report, a second after the
+    /// last key, as it always has.
+    private func evaluateFast() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        fastTokenPending = false
+        let cached = speculation
+        speculation = nil
+
+        let bundleID = session.currentFrontmostBundleID
+        let now = Self.now()
+        guard
+            case .proceed(let policy) = SafetyGate.preflight(
+                paused: paused,
+                secureInputEnabled: secureInputActive || secureInput.readNow(),
+                policy: settings.policy(for: bundleID)),
+            let pair = currentLayoutPair()
+        else { return }
+
+        let id = beginAttempt(
+            .automatic, trigger: .boundary,
+            earlier: [(.lastKey, lastKeyMark), (.boundary, boundaryMark)])
+        let key = verdictKey(policy: policy, pair: pair, bundleID: bundleID, at: now)
+        let detection: Detector.Detection?
+        let duration: TimeInterval
+        if let cached, cached.key == key {
+            latency.setVerdict(id, .cached)
+            detection = cached.detection
+            duration = cached.duration
+        } else {
+            latency.setVerdict(id, .computed)
+            latency.mark(id, .detectorStart)
+            let started = Self.now()
+            detection = runDetector(key, policy: policy, pair: pair)
+            duration = Self.now() - started
+            latency.mark(id, .detectorEnd)
+        }
+
+        guard let detection, case .autoApply = detection.decision else {
+            discardAttempt()
+            return
+        }
+        let snapshot = DecisionSnapshot(
+            detection: detection, policy: policy, bundleID: bundleID, duration: duration,
+            evaluatedAt: now)
+        beginGate(
+            for: detection.decision, snapshot: snapshot, policy: policy, bundleID: bundleID,
+            boundary: true)
+    }
+
+    /// Puts back the idle trigger a fast pass's gate cancelled, due when it
+    /// would have been due had the pass never run. Queue-confined.
+    private func resumeIdleTrigger() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard pendingEvaluation == nil, !session.isBufferEmpty,
+              let last = session.lastKeyTime
+        else { return }
+        guard
+            Self.evaluationRefusal(
+                captureActive: captureActive, isApplying: isApplying, isGating: isGating,
+                isSuppressed: isSuppressed) == nil
+        else { return }
+        let remaining = TypingSession.triggerDelay - (Self.now() - last)
+        let work = DispatchWorkItem { [weak self] in
+            self?.triggerFired()
+        }
+        pendingEvaluation = work
+        queue.asyncAfter(deadline: .now() + max(remaining, 0.001), execute: work)
+    }
+
+    // MARK: - Latency attempts
+
+    /// Opens the attempt the next gate and apply belong to. An attempt still
+    /// open at this point never reached an outcome. Queue-confined.
+    @discardableResult
+    private func beginAttempt(
+        _ path: LatencyPath, trigger: LatencyTrigger,
+        earlier: [(LatencyStage, UInt64?)] = []
+    ) -> UInt64 {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if attempt != nil { finishAttempt(.abandoned) }
+        let id = latency.begin(path: path, trigger: trigger, earlier: earlier)
+        attempt = id
+        return id
+    }
+
+    private func markAttempt(_ stage: LatencyStage) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        latency.mark(attempt, stage)
+    }
+
+    private func finishAttempt(_ outcome: LatencyOutcome) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        latency.finish(attempt, outcome)
+        attempt = nil
+    }
+
+    /// The evaluation had nothing to correct: not an attempt.
+    private func discardAttempt() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        latency.discard(attempt)
+        attempt = nil
+    }
+
+    /// A command refused before it could own the attempt slot — the slot may
+    /// belong to the apply that made it refuse.
+    private func recordRefusedCommand(_ path: LatencyPath, _ outcome: LatencyOutcome) {
+        latency.finish(latency.begin(path: path, trigger: .command), outcome)
+    }
+
     // MARK: - Evaluation
 
     /// Counts the words of a run the detector examined and left alone.
@@ -726,7 +1068,15 @@ final class TypingPipeline {
     /// something waiting to be corrected. A run that produced a candidate is
     /// never counted, however it was resolved, so wrong-layout text cannot
     /// teach itself into the dictionary.
-    private func learnVocabulary(from detection: Detector.Detection, using detector: Detector) {
+    ///
+    /// - Parameter misspelling: a word this evaluation offered to correct, in
+    ///   lower case, or nil. It is not counted. "Left alone" is true of it as
+    ///   far as the layout is concerned, and false in every sense that matters
+    ///   to a dictionary: ten typos of the same word would otherwise teach the
+    ///   typo, and from then on the spelling check would never flag it again.
+    private func learnVocabulary(
+        from detection: Detector.Detection, using detector: Detector, sparing misspelling: String?
+    ) {
         guard settings.learnVocabulary else { return }
         guard case .ignore = detection.decision, detection.region == nil else { return }
         // Not the whole buffer. With no candidate region there was no region to
@@ -745,7 +1095,9 @@ final class TypingPipeline {
         // ordinary writing sitting on disk. The gap this exists to close is
         // the vocabulary the subtitle corpus lacks, so that is all it records:
         // what is missing, and how often it is used.
-        let unknown = model.vocabulary(in: text).filter { !model.isKnownWord($0) }
+        let unknown = model.vocabulary(in: text).filter {
+            !model.isKnownWord($0) && $0 != misspelling
+        }
         guard !unknown.isEmpty else { return }
         let promoted = lexicon.observe(unknown, language: detection.typedLanguage)
         lexicon.saveIfDue()
@@ -765,6 +1117,9 @@ final class TypingPipeline {
     ///   `armSettledPass()`; the decision function is where it is read.
     private func evaluate(trailingTokenSettled: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
+        // This evaluation acts on every token in the buffer; the fast trigger
+        // waits for a new one.
+        forgetFastState()
 
         let bundleID = session.currentFrontmostBundleID
         let now = Self.now()
@@ -826,6 +1181,10 @@ final class TypingPipeline {
         let detector = Detector(englishLayout: pair.english, arabicLayout: pair.arabic)
         detector.englishModel.lexicon = lexicon
         detector.arabicModel.lexicon = lexicon
+        let id = beginAttempt(
+            .automatic, trigger: trailingTokenSettled ? .settled : .idle,
+            earlier: [(.lastKey, lastKeyMark)])
+        latency.mark(id, .detectorStart)
         let started = Self.now()
         // Step (b), second half: `suggestOnly` is capped inside the decision
         // function, which is the one place that reads `AppPolicy`.
@@ -836,16 +1195,12 @@ final class TypingPipeline {
                 recentlyUndone: undoSuppression.texts(bundleID: bundleID, at: now),
                 trailingTokenSettled: trailingTokenSettled)
         else {
+            discardAttempt()
             noteSkipped(.emptyBuffer)
             return
         }
         let duration = Self.now() - started
-
-        // Not on the second pass. It is the same buffer the first evaluation
-        // already read, so counting its words again would be one pause in the
-        // typing masquerading as two sightings — and ten sightings is what a
-        // word needs to join this person's dictionary.
-        if !trailingTokenSettled { learnVocabulary(from: detection, using: detector) }
+        latency.mark(id, .detectorEnd)
 
         let snapshot = DecisionSnapshot(
             detection: detection, policy: policy, bundleID: bundleID, duration: duration,
@@ -855,11 +1210,144 @@ final class TypingPipeline {
         // is history: the next time that refusal comes round it is news again.
         skipLedger.clear()
 
+        // Spelling is only asked about text the layout detector left alone, so
+        // a layout candidate always wins — and never on the second pass, which
+        // is the same buffer read again rather than anything new.
+        if !trailingTokenSettled,
+           let candidate = spellingCandidate(
+               for: detection, detector: detector, policy: policy, bundleID: bundleID, at: now)
+        {
+            askSpelling(
+                about: candidate, detection: detection, detector: detector, snapshot: snapshot,
+                policy: policy, bundleID: bundleID, startedAt: started)
+            return
+        }
+
+        // Not on the second pass. It is the same buffer the first evaluation
+        // already read, so counting its words again would be one pause in the
+        // typing masquerading as two sightings — and ten sightings is what a
+        // word needs to join this person's dictionary.
+        if !trailingTokenSettled {
+            learnVocabulary(from: detection, using: detector, sparing: nil)
+        }
+
         // Deliberately not published or logged yet. The snapshot carries the
         // region — the user's own text — and the focused field has not been
         // checked. In a password field that text is a password, and §6(c) says
         // nothing is shown. `resolveGate` publishes it, or does not.
         beginGate(for: detection.decision, snapshot: snapshot, policy: policy, bundleID: bundleID)
+    }
+
+    // MARK: - Spelling
+
+    /// The last word, when everything the text alone can say about it allows a
+    /// spelling check, or nil. Queue-confined.
+    private func spellingCandidate(
+        for detection: Detector.Detection, detector: Detector, policy: AppPolicy,
+        bundleID: String?, at now: TimeInterval
+    ) -> SpellingDecision.Candidate? {
+        guard settings.spellingSuggestions else { return nil }
+        guard case .ignore = detection.decision, detection.region == nil else { return nil }
+        // A card turned down is held back by `offerSuggestion` for a minute, but
+        // that is the last step. Feeding it to the guard as well makes the
+        // decision itself `ignore`, so the spell checker is not asked about a
+        // word the user has already answered for.
+        let refused = undoSuppression.texts(bundleID: bundleID, at: now)
+            .union(suppression.texts(bundleID: bundleID, at: now))
+        guard
+            case .candidate(let candidate) = SpellingDecision.screen(
+                text: session.currentText, language: detection.typedLanguage,
+                model: detector.model(for: detection.typedLanguage), policy: policy,
+                recentlyUndone: refused)
+        else { return nil }
+        return candidate
+    }
+
+    /// Asks the spell checker about `candidate` on the main thread, and carries
+    /// on with the evaluation when the answer is back on this queue.
+    /// Queue-confined.
+    ///
+    /// The ask is part of the gate rather than a step before it: `isGating` is
+    /// held across the hop, so a keystroke arriving meanwhile does not start a
+    /// second evaluation, and the input serial taken here is what decides
+    /// whether the answer is still about the text in front of the caret. The
+    /// same two mechanisms, used the same way, as the accessibility round trip.
+    ///
+    /// Both hops are `async`, for the reason `refreshLayoutSelection` gives.
+    private func askSpelling(
+        about candidate: SpellingDecision.Candidate,
+        detection: Detector.Detection,
+        detector: Detector,
+        snapshot: DecisionSnapshot,
+        policy: AppPolicy,
+        bundleID: String?,
+        startedAt started: TimeInterval
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isGating, !isApplying else { return }
+        isGating = true
+        cancelTrigger()
+        markAttempt(.spellingStart)
+        let serial = inputs.current
+        let source = spelling
+        let language = detection.typedLanguage
+
+        DispatchQueue.main.async { [weak self] in
+            let guesses = source.guesses(for: candidate.lookup, language: language)
+            guard let self else { return }
+            self.queue.async {
+                self.resolveSpelling(
+                    guesses, candidate: candidate, detection: detection, detector: detector,
+                    snapshot: snapshot, policy: policy, bundleID: bundleID, startedAt: started,
+                    serial: serial)
+            }
+        }
+    }
+
+    private func resolveSpelling(
+        _ guesses: [String]?,
+        candidate: SpellingDecision.Candidate,
+        detection: Detector.Detection,
+        detector: Detector,
+        snapshot: DecisionSnapshot,
+        policy: AppPolicy,
+        bundleID: String?,
+        startedAt started: TimeInterval,
+        serial: UInt64
+    ) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard isGating else { return }
+        isGating = false
+        markAttempt(.spellingEnd)
+
+        guard !inputs.hasMoved(since: serial) else {
+            finishAttempt(.refusedStale)
+            // The answer is about a word that is no longer the last thing in
+            // front of the caret. The keystroke that moved the serial had its
+            // own trigger swallowed by `isGating`, hence the re-arm — the same
+            // line as every other abandon path.
+            Log.pipeline.debug("spelling check abandoned: input arrived while it was asked")
+            if !session.isBufferEmpty { armTrigger() }
+            return
+        }
+
+        let decision = SpellingDecision.decide(
+            candidate: candidate, guesses: guesses,
+            model: detector.model(for: detection.typedLanguage),
+            layoutID: detector.layout(for: detection.typedLanguage).sourceID)
+        learnVocabulary(
+            from: detection, using: detector,
+            sparing: decision.fix == nil ? nil : candidate.lookup)
+
+        guard let fix = decision.fix else {
+            beginGate(
+                for: detection.decision, snapshot: snapshot, policy: policy, bundleID: bundleID)
+            return
+        }
+        let spellingSnapshot = DecisionSnapshot.spelling(
+            fix, policy: policy, bundleID: bundleID, duration: Self.now() - started,
+            evaluatedAt: snapshot.evaluatedAt)
+        beginGate(for: decision, snapshot: spellingSnapshot, policy: policy, bundleID: bundleID)
     }
 
     /// The first condition, in safety order, that stops an evaluation from
@@ -974,8 +1462,12 @@ final class TypingPipeline {
     /// The auto path asks for the caret text in the same round trip as the
     /// secure-field check — one focused-element read serves both, and the two
     /// answers then fail in opposite directions as `SafetyGate` documents.
+    ///
+    /// - Parameter boundary: the decision came from the boundary pass, which
+    ///   may only apply. See `resolveGate`.
     private func beginGate(
-        for decision: Decision, snapshot: DecisionSnapshot, policy: AppPolicy, bundleID: String?
+        for decision: Decision, snapshot: DecisionSnapshot, policy: AppPolicy, bundleID: String?,
+        boundary: Bool = false
     ) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !isGating, !isApplying else { return }
@@ -990,11 +1482,13 @@ final class TypingPipeline {
             Log.fix.info(
                 "fix withheld: \(refusal.rawValue, privacy: .public) over \(fix.deleteCount, privacy: .public) clusters"
             )
+            finishAttempt(.refusedOther)
             return
         }
 
         isGating = true
         cancelTrigger()
+        markAttempt(.gateQueued)
         let serial = inputs.current
         let inspection = SafetyGate.inspection(
             for: decision, skipVerify: settings.skipsAXVerify(bundleID))
@@ -1007,7 +1501,8 @@ final class TypingPipeline {
             self.queue.async {
                 self.resolveGate(
                     inspected, decision: decision, snapshot: snapshot, policy: policy,
-                    bundleID: bundleID, verified: inspection.caretTextLength != nil, serial: serial)
+                    bundleID: bundleID, verified: inspection.caretTextLength != nil, serial: serial,
+                    boundary: boundary)
             }
         }
     }
@@ -1019,18 +1514,28 @@ final class TypingPipeline {
         policy: AppPolicy,
         bundleID: String?,
         verified: Bool,
-        serial: UInt64
+        serial: UInt64,
+        boundary: Bool
     ) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard isGating else { return }
         isGating = false
+        markAttempt(.gateAnswered)
 
         guard !inputs.hasMoved(since: serial) else {
+            if decision.fix == nil { discardAttempt() } else { finishAttempt(.refusedStale) }
             // Something happened while we were asking — a keystroke, a click,
             // an app switch. The decision is about text that has since moved,
             // and publishing it would show a region that is no longer there.
             Log.pipeline.debug("evaluation abandoned: input arrived during the accessibility check")
             if !session.isBufferEmpty { armTrigger() }
+            // The fast pass never reached a verdict on this buffer, and the
+            // key that moved it could not arm the trigger while the gate was
+            // open.
+            if boundary, !session.isBufferEmpty {
+                fastTokenPending = true
+                armFastTrigger()
+            }
             return
         }
 
@@ -1045,6 +1550,23 @@ final class TypingPipeline {
 
         let resolution = SafetyGate.resolve(
             decision: decision, secureField: focus.security, verification: verification)
+
+        // A boundary pass only ever applies. A fix the gate would not let it
+        // apply — a caret that does not match, say — is left exactly as it
+        // was for the idle evaluation, whose trigger the gate cancelled: not
+        // published, not offered, and due when it would have been anyway. A
+        // password field is the exception, and goes down the ordinary path
+        // below: dropping that buffer is a safeguard, not a verdict.
+        if boundary {
+            switch resolution {
+            case .autoApply, .drop:
+                break
+            case .suggest, .nothing:
+                discardAttempt()
+                resumeIdleTrigger()
+                return
+            }
+        }
 
         // The region-carrying publication, gated by the pure rule.
         if resolution.mayPublishRegion {
@@ -1063,6 +1585,7 @@ final class TypingPipeline {
         case .drop(let reason):
             // Everything about the evaluation is withheld: only that it was
             // skipped, and why. No region, no scores, no `decision` log line.
+            if decision.fix == nil { discardAttempt() } else { finishAttempt(.refusedOther) }
             Log.pipeline.info("buffer dropped: \(reason, privacy: .public)")
             publish(
                 .skipped(
@@ -1077,22 +1600,31 @@ final class TypingPipeline {
             resetBuffer(reason: .secureInput)
 
         case .suggest:
-            guard let fix = decision.fix else { break }
-            offerSuggestion(fix, bundleID: bundleID, serial: serial)
+            guard let fix = decision.fix else {
+                discardAttempt()
+                break
+            }
+            let offered = offerSuggestion(fix, bundleID: bundleID, serial: serial)
+            finishAttempt(offered ? .suggested : .refusedOther)
 
         case .autoApply:
-            guard let fix = decision.fix else { break }
+            guard let fix = decision.fix else {
+                discardAttempt()
+                break
+            }
             // The accept and undo paths both re-check this before they delete;
             // the auto path must too. The gate took ~250ms, and a grant revoked
             // inside that window — the tap stopped, a pause, the app set to
             // Off — must not reach `beginApply`.
             guard captureActive, !isSuppressed else {
                 Log.fix.info("auto-apply refused: the pipeline is suspended")
+                finishAttempt(.refusedOther)
                 break
             }
             beginApply(fix, bundleID: bundleID, verifiedAt: serial, kind: .auto)
 
         case .nothing:
+            discardAttempt()
             // The detector looked and left the text alone. If it did so because
             // the word at the caret was not finished with a space, a longer
             // silence is the only thing that can change the answer — so the
@@ -1108,7 +1640,9 @@ final class TypingPipeline {
     /// - Parameter serial: the input serial the decision was taken at, and the
     ///   token the eventual acceptance is validated against. It is the gate's
     ///   serial, which `resolveGate` has just confirmed has not moved.
-    private func offerSuggestion(_ fix: Fix, bundleID: String?, serial: UInt64) {
+    /// - Returns: whether a card was raised.
+    @discardableResult
+    private func offerSuggestion(_ fix: Fix, bundleID: String?, serial: UInt64) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
 
         // One offer at a time. Reaching here with one already open takes an
@@ -1127,7 +1661,7 @@ final class TypingPipeline {
             // back here as well: taking a fix back and being offered it again a
             // second later is the same loop with an extra insult.
             Log.pipeline.debug("suggestion withheld: the same text was refused here recently")
-            return
+            return false
         }
 
         pendingSuggestion = PendingSuggestion(fix: fix, bundleID: bundleID, serial: serial)
@@ -1136,6 +1670,7 @@ final class TypingPipeline {
         )
         onSuggest?(
             SuggestionOffer(fix: fix, pid: frontmost.current.processIdentifier))
+        return true
     }
 
     /// Takes the panel down and remembers the refusal. A no-op when nothing is
@@ -1187,6 +1722,7 @@ final class TypingPipeline {
             // would delete is no longer the span it was computed from, so the
             // only safe reading is the refusal.
             Log.pipeline.info("suggestion not applied: input arrived after the panel appeared")
+            recordRefusedCommand(.acceptedSuggestion, .refusedStale)
             suppression.record(
                 text: pending.fix.replacedText, bundleID: pending.bundleID, at: Self.now())
             return
@@ -1196,9 +1732,11 @@ final class TypingPipeline {
             // Silence here would look exactly like a broken accept key, so the
             // refusal is shown even though the user can do nothing about it.
             Log.pipeline.info("suggestion not applied: the pipeline is busy or suspended")
+            recordRefusedCommand(.acceptedSuggestion, .refusedOther)
             onRequestRejected?()
             return
         }
+        beginAttempt(.acceptedSuggestion, trigger: .command)
         beginAcceptGate(pending)
     }
 
@@ -1211,6 +1749,7 @@ final class TypingPipeline {
         dispatchPrecondition(condition: .onQueue(queue))
         isGating = true
         cancelTrigger()
+        markAttempt(.gateQueued)
 
         let serial = pending.serial
         let caretTextLength =
@@ -1235,8 +1774,10 @@ final class TypingPipeline {
         dispatchPrecondition(condition: .onQueue(queue))
         guard isGating else { return }
         isGating = false
+        markAttempt(.gateAnswered)
 
         guard !inputs.hasMoved(since: serial) else {
+            finishAttempt(.refusedStale)
             Log.pipeline.info("accepted fix abandoned: input arrived during the caret check")
             // The keystroke that abandoned this arrived while `isGating` was
             // set, so its own `armTrigger` was swallowed by the guard there.
@@ -1267,11 +1808,13 @@ final class TypingPipeline {
                 pending.fix, bundleID: pending.bundleID, verifiedAt: serial, kind: .accepted)
 
         case .drop(let reason):
+            finishAttempt(.refusedOther)
             Log.pipeline.info("accepted fix dropped: \(reason, privacy: .public)")
             resetBuffer(reason: .secureInput)
             onRequestRejected?()
 
         case .suggest(let downgradedFrom):
+            finishAttempt(.refusedOther)
             // Re-offering would be a loop: the same check would fail again. The
             // user asked, the screen does not match, and saying so is the only
             // honest outcome.
@@ -1281,7 +1824,7 @@ final class TypingPipeline {
             onRequestRejected?()
 
         case .nothing:
-            break
+            discardAttempt()
         }
     }
 
@@ -1334,15 +1877,18 @@ final class TypingPipeline {
             deleting: inverse.deleteCount, of: inverse.replacedText)
         {
             Log.fix.info("undo refused: \(refusal.rawValue, privacy: .public)")
+            recordRefusedCommand(.undo, .refusedOther)
             onRequestRejected?()
             return
         }
         guard captureActive, !isSuppressed, !isApplying, !isGating else {
             Log.fix.info("undo refused: the pipeline is busy or suspended")
+            recordRefusedCommand(.undo, .refusedOther)
             onRequestRejected?()
             return
         }
         guard let applied = history.takeUndoable(now: Date()) else { return }
+        beginAttempt(.undo, trigger: .command)
 
         // A card on screen is about text that is about to change underneath it.
         // Not remembered as a refusal: the user was not answering the card.
@@ -1358,6 +1904,7 @@ final class TypingPipeline {
         dispatchPrecondition(condition: .onQueue(queue))
         isGating = true
         cancelTrigger()
+        markAttempt(.gateQueued)
 
         let inverse = applied.fix.inverted
         let serial = inputs.current
@@ -1383,8 +1930,10 @@ final class TypingPipeline {
         dispatchPrecondition(condition: .onQueue(queue))
         guard isGating else { return }
         isGating = false
+        markAttempt(.gateAnswered)
 
         guard !inputs.hasMoved(since: serial) else {
+            finishAttempt(.refusedStale)
             Log.fix.info("undo abandoned: input arrived during the caret check")
             // Nothing was posted, so the fix is still on screen and still worth
             // offering. Same re-arm as the other two abandon paths.
@@ -1416,11 +1965,13 @@ final class TypingPipeline {
                 kind: .undo(original: applied))
 
         case .drop(let reason):
+            finishAttempt(.refusedOther)
             Log.fix.info("undo dropped: \(reason, privacy: .public)")
             resetBuffer(reason: .secureInput)
             onRequestRejected?()
 
         case .suggest(let downgradedFrom):
+            finishAttempt(.refusedOther)
             // The corrected text is not where it was put. Deleting back from
             // the caret would eat something else, and the slot stays gone: what
             // is on screen is no longer the fix this undo was about.
@@ -1430,7 +1981,7 @@ final class TypingPipeline {
             onRequestRejected?()
 
         case .nothing:
-            break
+            discardAttempt()
         }
     }
 
@@ -1466,6 +2017,7 @@ final class TypingPipeline {
             // broken key, so the refusal is shown even though there is nothing
             // to be done about it.
             Log.fix.info("flip refused: the pipeline is busy or suspended")
+            recordRefusedCommand(.flipSelection, .refusedOther)
             onRequestRejected?()
             return
         }
@@ -1488,6 +2040,7 @@ final class TypingPipeline {
         case .blocked(let reason, let reset):
             if let reset { resetBuffer(reason: reset) }
             Log.fix.info("flip refused: \(reason, privacy: .public)")
+            recordRefusedCommand(.flipSelection, .refusedOther)
             onRequestRejected?()
             return
         case .proceed:
@@ -1503,6 +2056,7 @@ final class TypingPipeline {
             // main thread after every invalidation, and enumerating input
             // sources from here is a Text Input Sources call off-main.
             Log.fix.info("flip refused: the layout cache is cold")
+            recordRefusedCommand(.flipSelection, .refusedOther)
             onRequestRejected?()
             return
         }
@@ -1515,8 +2069,10 @@ final class TypingPipeline {
         dismissSuggestion("a flip was requested", remember: false)
         inputs.bump()
 
+        beginAttempt(.flipSelection, trigger: .command)
         isGating = true
         cancelTrigger()
+        markAttempt(.gateQueued)
         let serial = inputs.current
         // The pid, unlike the identifier, comes from the tracker: it is what
         // the accessibility calls are addressed to, and a stale one asks a
@@ -1538,6 +2094,7 @@ final class TypingPipeline {
                 // `SafetyGate.resolve` at the end of the chain.
                 guard SafetyGate.allowsExplicitCommand(secureField: inspected.security) else {
                     self.isGating = false
+                    self.finishAttempt(.refusedOther)
                     Log.fix.info("flip refused: the focused field is a password field")
                     self.resetBuffer(reason: .secureInput)
                     self.onRequestRejected?()
@@ -1560,6 +2117,7 @@ final class TypingPipeline {
         guard isGating else { return false }
         guard !inputs.hasMoved(since: serial) else {
             isGating = false
+            finishAttempt(.refusedStale)
             Log.fix.info("flip abandoned: input arrived during \(stage, privacy: .public)")
             // The keystroke that abandoned this arrived while `isGating` was
             // set, so its own `armTrigger` was swallowed by the guard there.
@@ -1640,6 +2198,7 @@ final class TypingPipeline {
                     // whether anything is highlighted is unknown rather than
                     // known to be nothing.
                     self.isGating = false
+                    self.finishAttempt(.refusedOther)
                     Log.fix.info("flip refused: the selection went unanswered")
                     self.onRequestRejected?()
 
@@ -1649,6 +2208,7 @@ final class TypingPipeline {
                     // would rewrite a completely different span of the
                     // document from the one the user meant.
                     self.isGating = false
+                    self.finishAttempt(.refusedOther)
                     Log.fix.info(
                         "flip refused: the selection could not be read (\(error.description, privacy: .public))"
                     )
@@ -1671,6 +2231,7 @@ final class TypingPipeline {
         let text = session.currentText
         guard !text.isEmpty else {
             isGating = false
+            discardAttempt()
             // Nothing selected and nothing typed. The flip chord is global,
             // and most presses of it in that state are meant for the
             // application underneath, so this is silent for exactly the reason
@@ -1693,12 +2254,14 @@ final class TypingPipeline {
         serial: UInt64
     ) {
         dispatchPrecondition(condition: .onQueue(queue))
+        latency.setPath(attempt, overSelection ? .flipSelection : .flipTypedRun)
 
         guard let flip = FlipBuilder.flip(text, english: pair.english, arabic: pair.arabic) else {
             // There *was* text — a selection, or a typed run — so the user has
             // every reason to expect something to happen. Silence would read
             // as a dead key rather than as "this text does not flip".
             isGating = false
+            finishAttempt(.refusedOther)
             Log.fix.info("flip refused: nothing in the text maps to the other layout")
             onRequestRejected?()
             return
@@ -1716,6 +2279,7 @@ final class TypingPipeline {
            let refusal = TextGuards.deleteRefusal(deleting: flip.original.count, of: flip.original)
         {
             isGating = false
+            finishAttempt(.refusedOther)
             Log.fix.info("flip refused: \(refusal.rawValue, privacy: .public)")
             onRequestRejected?()
             return
@@ -1738,6 +2302,7 @@ final class TypingPipeline {
         }
 
         isGating = false
+        markAttempt(.gateAnswered)
         // `.proceed` rather than a caret verdict, and this is the one place
         // that is right: a live selection is precisely the state
         // `CaretVerification` fails closed on (`.selectionPresent`), because
@@ -1753,18 +2318,20 @@ final class TypingPipeline {
                 kind: .flip(flip, overSelection: true))
 
         case .drop(let reason):
+            finishAttempt(.refusedOther)
             Log.fix.info("flip dropped: \(reason, privacy: .public)")
             resetBuffer(reason: .secureInput)
             onRequestRejected?()
 
         case .suggest(let downgradedFrom):
+            finishAttempt(.refusedOther)
             Log.fix.info(
                 "flip refused: \(downgradedFrom ?? "the caret could not be verified", privacy: .public)"
             )
             onRequestRejected?()
 
         case .nothing:
-            break
+            discardAttempt()
         }
     }
 
@@ -1781,6 +2348,7 @@ final class TypingPipeline {
             // pointed at the text — a selection, an offer, an undo — and not
             // here, where the span is inferred from the buffer alone.
             isGating = false
+            finishAttempt(.refusedOther)
             Log.fix.info("flip refused: the caret cannot be verified in this app")
             onRequestRejected?()
             return
@@ -1794,6 +2362,7 @@ final class TypingPipeline {
                     return
                 }
                 self.isGating = false
+                self.markAttempt(.gateAnswered)
 
                 // `.required`, not `.bestEffort`: this path deletes up to the
                 // whole buffer — text the user named a command for, not text
@@ -1812,18 +2381,20 @@ final class TypingPipeline {
                         kind: .flip(flip, overSelection: false))
 
                 case .drop(let reason):
+                    self.finishAttempt(.refusedOther)
                     Log.fix.info("flip dropped: \(reason, privacy: .public)")
                     self.resetBuffer(reason: .secureInput)
                     self.onRequestRejected?()
 
                 case .suggest(let downgradedFrom):
+                    self.finishAttempt(.refusedOther)
                     Log.fix.info(
                         "flip refused: \(downgradedFrom ?? "the caret could not be verified", privacy: .public)"
                     )
                     self.onRequestRejected?()
 
                 case .nothing:
-                    break
+                    self.discardAttempt()
                 }
             }
         }
@@ -1872,6 +2443,7 @@ final class TypingPipeline {
     ) {
         isApplying = true
         droppedInputDuringApply = false
+        applyOutcome = nil
         cancelTrigger()
         // Taken here rather than threaded down from each gate: the gates call
         // this synchronously, in the same queue block, so it is the same value
@@ -1880,6 +2452,7 @@ final class TypingPipeline {
 
         let inputs = self.inputs
         let isStale = { inputs.hasMoved(since: verifiedAt) }
+        let hooks = editHooks()
         let completion: (Result<FixProgress, FixFailure>) -> Void = { [weak self] result in
             guard let self else { return }
             self.queue.async {
@@ -1901,13 +2474,85 @@ final class TypingPipeline {
                 targetLayoutID: flip.targetLayoutID,
                 in: bundleID,
                 isStale: isStale,
+                hooks: hooks,
                 completion: completion)
         } else {
+            let layout =
+                fix.kind == .layout ? "switch to \(fix.targetLayoutID)" : "keep the layout (spelling)"
             Log.fix.info(
-                "\(kind.description, privacy: .public): delete \(fix.deleteCount, privacy: .public) clusters, insert \(fix.insertText.count, privacy: .public), switch to \(fix.targetLayoutID, privacy: .public)"
+                "\(kind.description, privacy: .public): delete \(fix.deleteCount, privacy: .public) clusters, insert \(fix.insertText.count, privacy: .public), \(layout, privacy: .public)"
             )
-            fixEngine.apply(fix, in: bundleID, isStale: isStale, completion: completion)
+            fixEngine.apply(
+                fix, in: bundleID, wholeSwap: mayWholeSwap(kind, bundleID: bundleID),
+                isStale: isStale, hooks: hooks, completion: completion)
         }
+    }
+
+    /// Whether this apply may try the whole swap before the burst.
+    ///
+    /// Only where the burst itself would run unattended in an ordinary app:
+    /// an automatic fix, an accepted suggestion, an undo. Not a flip — the
+    /// selection flip types over a selection it never measured, and the
+    /// typed-run flip was left on the path it has always taken. Not an app
+    /// the user set to anything but `normal`, and not one exempted from
+    /// caret verification, because the swap is only safe against a verified
+    /// caret.
+    private func mayWholeSwap(_ kind: ApplyKind, bundleID: String?) -> Bool {
+        guard settings.wholeSwap else { return false }
+        switch kind {
+        case .auto, .accepted, .undo: break
+        case .flip: return false
+        }
+        return settings.policy(for: bundleID) == .normal && !settings.skipsAXVerify(bundleID)
+    }
+
+    /// What the injector reports back mid-sequence, and the hold it engages.
+    ///
+    /// The hold is engaged only with `fastBoundary` on — for every apply then,
+    /// not only a boundary one, because a keystroke landing in a burst does the
+    /// same damage whatever started the burst. It begins after the modifier
+    /// pre-flight and before the injector's last staleness check: a key that
+    /// arrived earlier has already moved the serial and abandons the apply,
+    /// and one that arrives later is held, so it cannot reach the screen the
+    /// burst is counted against. A hold that is still letting go of an earlier
+    /// apply's keys refuses, and the apply is abandoned as stale, because those
+    /// keys are input the verification never saw. Queue-confined.
+    private func editHooks() -> EditHooks {
+        let tracker = latency
+        let id = attempt
+        let hold = settings.fastBoundary ? self.hold : nil
+        let ticket = HoldTicketBox()
+        applyHold = ticket
+        return EditHooks(
+            willStart: { strategy in
+                tracker.editStarted(id, by: strategy)
+                guard let hold else { return true }
+                switch hold.engage() {
+                case .engaged(let engaged):
+                    ticket.set(engaged)
+                    return true
+                case .unavailable:
+                    return true
+                case .busy:
+                    return false
+                }
+            },
+            didEdit: { tracker.mark(id, .editEnd) },
+            didSwitchLayout: { tracker.mark(id, .layoutConfirmed) },
+            swapStep: { step in
+                switch step {
+                case .checked: tracker.mark(id, .swapChecked)
+                case .written: tracker.mark(id, .swapWritten)
+                }
+            },
+            didFallBack: { _ in tracker.fellBack(id) })
+    }
+
+    /// Lets go of the keys the apply in flight held. Queue-confined.
+    private func releaseHold() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if let ticket = applyHold?.take() { hold?.release(ticket) }
+        applyHold = nil
     }
 
     private func finishApply(
@@ -1920,6 +2565,7 @@ final class TypingPipeline {
         var transientFailure = false
         switch result {
         case .success(let succeeded):
+            applyOutcome = .applied
             progress = succeeded
             switch kind {
             case .auto, .accepted:
@@ -1990,9 +2636,21 @@ final class TypingPipeline {
                 return
             }
         case .failure(let failure):
+            // At once rather than at the end of the tail: nothing more of this
+            // apply is coming, and the held keys are the user's.
+            releaseHold()
+            applyOutcome = failure.error == .inputSinceVerification ? .refusedStale : .refusedOther
             progress = failure.progress
             transientFailure = failure.error.isTransient
             lastDecision?.result = "failed: \(failure.error.description)"
+            if failure.error.leavesScreenUnknown {
+                // The same as a tap interruption: what is in front of the
+                // caret is not known, so neither the buffer (reset below,
+                // because the progress says the screen was touched) nor an
+                // undo counted from the caret can stand.
+                inputs.bump()
+                history.invalidate(.purged)
+            }
             if case .undo(let original) = kind, progress.touchedNothing, !droppedInputDuringApply {
                 // The undo never reached the screen — a modifier still held
                 // from the chord itself is the common case — so the fix is
@@ -2114,6 +2772,13 @@ final class TypingPipeline {
                 self.armTrigger()
             }
             self.droppedInputDuringApply = false
+            // Only now, with `isApplying` down: the held keys come back
+            // through the tap and have to be buffered as typing, not dropped
+            // as input that landed in the middle of a fix.
+            self.releaseHold()
+            self.markAttempt(.ready)
+            self.finishAttempt(self.applyOutcome ?? .abandoned)
+            self.applyOutcome = nil
         }
     }
 
@@ -2130,6 +2795,7 @@ final class TypingPipeline {
             history.invalidate(.purged)
         }
         let snapshot = session.reset(reason: reason, at: Self.now())
+        forgetFastState()
         onChange?(snapshot)
     }
 
@@ -2210,5 +2876,62 @@ final class TypingPipeline {
     var isEvaluationArmed: Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         return pendingEvaluation != nil
+    }
+
+    /// Whether the fast trigger is waiting out its quiet period.
+    /// Queue-confined.
+    var isFastTriggerArmed: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return pendingFast != nil
+    }
+
+    /// The buffered keys. Queue-confined; for tests that need to judge the
+    /// exact buffer an edit was made from.
+    var bufferKeys: [CapturedKey] {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return session.bufferKeys
+    }
+
+    /// Whether a speculative verdict is cached. Queue-confined.
+    var hasSpeculativeVerdict: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return speculation != nil
+    }
+
+    /// Whether the fast trigger, firing now, would use the cached verdict
+    /// rather than compute one: the same comparison `evaluateFast` makes.
+    /// Queue-confined.
+    var speculativeVerdictIsCurrent: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let bundleID = session.currentFrontmostBundleID
+        guard let speculation,
+              case .proceed(let policy) = SafetyGate.preflight(
+                  paused: paused, secureInputEnabled: secureInputActive,
+                  policy: settings.policy(for: bundleID)),
+              let pair = currentLayoutPair()
+        else { return false }
+        return speculation.key
+            == verdictKey(policy: policy, pair: pair, bundleID: bundleID, at: Self.now())
+    }
+}
+
+/// The hold an apply engaged, handed from the injector's queue, which engages
+/// it, to the pipeline's, which lets it go.
+private final class HoldTicketBox {
+    private let lock = NSLock()
+    private var ticket: InputHold.Ticket?
+
+    func set(_ value: InputHold.Ticket) {
+        lock.lock()
+        ticket = value
+        lock.unlock()
+    }
+
+    func take() -> InputHold.Ticket? {
+        lock.lock()
+        defer { lock.unlock() }
+        let taken = ticket
+        ticket = nil
+        return taken
     }
 }
