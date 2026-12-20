@@ -1,6 +1,6 @@
 cask "harf" do
-  version "1.0.1"
-  sha256 "35d3bf35b3612855bb56a55d9dcdec0d7d5562ab551ee3478875d98957d9b955"
+  version "1.1.0"
+  sha256 "a55c7b28ab50503479e7c5aef65ccb2b695fc97d837c0d76f2e936251aca9cb1"
 
   url "https://github.com/alialhawas/Harf/releases/download/v#{version}/Harf-#{version}.dmg"
   name "Harf"
