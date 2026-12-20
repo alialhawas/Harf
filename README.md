@@ -19,7 +19,7 @@ unasked.
 
 It runs as a background agent with no Dock icon, makes no network request unless
 you explicitly ask it to check for a new version, and keeps everything it
-observes on the machine. Version 1.0.1, macOS 14 or newer.
+observes on the machine. Version 1.1.0, macOS 14 or newer.
 
 ## Why this exists
 
@@ -821,7 +821,7 @@ Two escape hatches, both for development:
 `harf --status` prints every setting, permission and list in full:
 
 ```
-Harf 1.0.1
+Harf 1.1.0
 
   running          yes (process 4321)
   accessibility    yes
