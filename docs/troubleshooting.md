@@ -48,6 +48,12 @@ The settings switch clears that key when you switch it off; `defaults write …
 decision with both scores and the guards that fired, and the last 50 key events.
 Its contents are sensitive — it is the one place typed text is displayed.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="debug-window-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="debug-window-light.png">
+  <img src="debug-window-light.png" alt="The Harf Debug window just after hgsghl ugd;l was typed in TextEdit and fixed: an empty buffer, the last decision with verdict autoApply, scores 0.13 / 0.90, delete 12, insert السلام عليكم, result applied, and the twelve keystrokes in the event table." width="560">
+</picture>
+
 ## Nothing happens in one particular app
 
 Before deleting anything, Harf asks the focused app what text sits in front of

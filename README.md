@@ -121,6 +121,28 @@ that. Full reference: [docs/command-line.md](docs/command-line.md).
 
 More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
+### The debug window
+
+Menu → **Debug Window** shows what Harf currently holds and why it last acted.
+It is the one place typed text is displayed, so its contents are sensitive. It
+holds nothing while it is closed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/debug-window-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/debug-window-light.png">
+  <img src="docs/debug-window-light.png" alt="The Harf Debug window just after hgsghl ugd;l was typed in TextEdit and fixed: an empty buffer, the last decision with verdict autoApply, scores 0.13 / 0.90, delete 12, insert السلام عليكم, result applied, and the twelve keystrokes in the event table." width="560">
+</picture>
+
+Here `hgsghl ugd;l` was typed in TextEdit and fixed. **Buffer** is empty again:
+0 keys, last reset `manual` (Harf clears it once a fix is written), frontmost
+app `com.apple.TextEdit`. **Decisions** shows the evaluation of the region
+`hgsghl ugd;l`: verdict `autoApply`; `cur / alt` 0.13 / 0.90, the scores of the
+keys read through the current layout and through the other one; no guards
+fired; policy `normal`; 45.6 ms to decide. It deleted 12 characters, inserted
+`السلام عليكم`, and the result was `applied`. The table lists the last keys,
+newest first: key code, modifiers, the text each produced, what the buffer did
+with it (`append`), and its age when the window last updated.
+
 ## How it works
 
 <p align="center">
